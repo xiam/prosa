@@ -1,0 +1,18 @@
+// Standalone language example: comma-separated name=value assignments.
+language Assignments
+version 1.2.3
+
+// Lexical rules: character classes, reusable patterns, and tokens.
+class D = 0-9
+class Letter = a-z | A-Z
+pattern Word = Letter (Letter | D)*
+token Identifier = Word
+token Equal = "="
+token Number = D+
+
+// Syntax rules: nodes and the single grammar entry point (root).
+node Assignment = Identifier->name Equal (Number | Identifier)->value
+root File = {
+    Assignment->items
+    ("," Assignment->items)*
+}

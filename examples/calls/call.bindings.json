@@ -1,0 +1,39 @@
+{
+  "operands": {
+    "CallName": {
+      "kind": "token",
+      "rule": "p.Tok(p.Kind(\"name\"))"
+    },
+    "Scalar": {
+      "kind": "node",
+      "rule": "p.Make(\"scalar\", \"scalar\", p.Bind(\"value\", p.Tok(p.Kind(\"name\"))))"
+    }
+  },
+  "rules": {
+    "FunctionCall": {
+      "slot": "\"call\"",
+      "kind": "\"call\"",
+      "lookahead": 2,
+      "fields": {
+        "name": {
+          "operand": "CallName",
+          "shape": "required"
+        },
+        "arguments": {
+          "shape": "list"
+        }
+      },
+      "requireDirectCaptures": [
+        "CallName",
+        "FunctionCall",
+        "Scalar"
+      ],
+      "fieldOperands": {
+        "arguments": [
+          "FunctionCall",
+          "Scalar"
+        ]
+      }
+    }
+  }
+}

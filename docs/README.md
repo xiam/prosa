@@ -1,0 +1,7 @@
+# Prosa documentation
+
+- [Use Prosa](usage.md): validate grammars, link fragments, and run checks.
+- [Generate Go parsers](generate-go.md): standalone ByteScan/LeafKit parsers and host-bound fragments.
+- [Import Bison/Yacc grammars](yaccimport.md): parse `.y` grammars, desugar EBNF lists/nullables, and emit Prosa fragments via `yacc2prosa`.
+- [Import PEG grammars](peg-import.md): parse PEP 617-style `.gram` grammars, preserve literal quote categories and single-token lookaheads, and emit Prosa fragments and bindings via `peg2prosa`.
+- [Specifications](specs/README.md): Prosa grammar, ByteScan/LeafKit frontend, and Go generation contracts.

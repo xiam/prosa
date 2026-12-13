@@ -1,0 +1,21 @@
+{
+  "prefix": "Prosa",
+  "imports": {"tree": "github.com/xiam/leafkit/tree"},
+  "operands": {
+    "Number": {"kind": "token", "rule": "p.Tok(p.Kind(\"Number\"))"},
+    "LimitKeyword": {"kind": "token", "rule": "p.Drop(p.Tok(p.Kind(\"LimitKeyword\")))"},
+    "OffsetKeyword": {"kind": "token", "rule": "p.Drop(p.Tok(p.Kind(\"OffsetKeyword\")))"}
+  },
+  "rules": {
+    "Count": {"slot": "\"count\"", "kind": "tree.Kind(\"number\")", "guard": "nonnegative", "exactToken": "Number"},
+    "Offset": {"slot": "\"offset\"", "kind": "tree.Kind(\"number\")", "guard": "nonnegative", "exactToken": "Number"},
+    "Limit": {
+      "slot": "\"limit\"", "kind": "tree.Kind(\"limit\")", "lookahead": 2,
+      "requireDirectCaptures": ["shared/count.prosa#Count"],
+      "fields": {
+        "count": {"operand": "Count", "shape": "required"},
+        "offset": {"operand": "Offset", "shape": "optional"}
+      }
+    }
+  }
+}

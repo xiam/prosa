@@ -1,0 +1,4 @@
+language MySQLLimit
+import "shared/count.prosa" as shared
+node Offset = Number
+root Limit = LimitKeyword (Offset->offset "," shared.Count->count | shared.Count->count (OffsetKeyword Offset->offset)?)

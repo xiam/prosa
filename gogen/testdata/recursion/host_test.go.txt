@@ -1,0 +1,96 @@
+package main
+
+import (
+	p "github.com/xiam/leafkit/parser"
+	"github.com/xiam/leafkit/tree"
+	"strings"
+	"testing"
+)
+
+func span(t *testing.T, s tree.Span, start, end int) {
+	t.Helper()
+	if s.Start != start || s.End != end || s.Source != "calls" {
+		t.Fatalf("span=%v want [%d,%d)", s, start, end)
+	}
+}
+func call(t *testing.T, n tree.Node, name string, start, end, nameStart int, count int) *FunctionCall {
+	t.Helper()
+	c, ok := n.(*FunctionCall)
+	if !ok {
+		t.Fatalf("got %T", n)
+	}
+	if c.Info().Kind != "call" || c.Name.Text != name || c.Name.Kind != "name" || len(c.Arguments) != count {
+		t.Fatalf("call=%#v", c)
+	}
+	span(t, c.Info().Span, start, end)
+	span(t, c.Name.Span, nameStart, nameStart+len(name))
+	return c
+}
+func scalar(t *testing.T, n tree.Node, name string, start, end, tokenStart int) {
+	t.Helper()
+	s, ok := n.(*Scalar)
+	if !ok {
+		t.Fatalf("got %T", n)
+	}
+	if s.Info().Kind != "scalar" || s.Token.Text != name || s.Token.Kind != "name" {
+		t.Fatalf("scalar=%#v", s)
+	}
+	span(t, s.Info().Span, start, end)
+	span(t, s.Token.Span, tokenStart, tokenStart+len(name))
+}
+func TestCalls(t *testing.T) {
+	a, err := parse("f()", p.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, a, "f", 0, 3, 0, 0)
+	b, err := parse("f(g, g())", p.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, b, "f", 0, 9, 0, 2)
+	scalar(t, b.Arguments[0], "g", 2, 3, 2)
+	call(t, b.Arguments[1], "g", 4, 8, 5, 0)
+	c, err := parse("f(g(x), y)", p.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, c, "f", 0, 10, 0, 2)
+	inner := call(t, c.Arguments[0], "g", 2, 6, 2, 1)
+	scalar(t, inner.Arguments[0], "x", 4, 5, 4)
+	scalar(t, c.Arguments[1], "y", 7, 9, 8)
+}
+func TestMalformedAndLimits(t *testing.T) {
+	n, err := parse("f(g(x", p.Limits{})
+	if n != nil || err == nil || !strings.Contains(err.Error(), ")") {
+		t.Fatalf("malformed: %v %v", n, err)
+	}
+	if _, err := parse("f(g(x))", p.Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	deep := strings.Repeat("f(", 100) + "x" + strings.Repeat(")", 100)
+	n, err = parse(deep, p.Limits{Depth: 32, Steps: 100000})
+	if n != nil || err == nil || !strings.Contains(err.Error(), "depth") {
+		t.Fatalf("depth: %v %v", n, err)
+	}
+	if _, err := parse("f(g(x))", p.Limits{Depth: 256, Steps: 100000}); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestRegistration(t *testing.T) {
+	if err := ProsaRegisterRules(nil); err == nil {
+		t.Fatal("accepted nil table")
+	}
+	existing := p.Tok(p.Word("host"))
+	rules := map[string]p.Rule{"ProsaFunctionCall": existing, "host": existing}
+	if err := ProsaRegisterRules(rules); err == nil || len(rules) != 2 {
+		t.Fatal("collision", err, rules)
+	}
+	rules = map[string]p.Rule{"host": existing}
+	if err := ProsaRegisterRules(rules); err != nil || len(rules) != 2 {
+		t.Fatal(err, rules)
+	}
+	if err := ProsaRegisterRules(rules); err == nil || len(rules) != 2 {
+		t.Fatal("second registration", err, rules)
+	}
+}

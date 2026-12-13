@@ -1,0 +1,100 @@
+# Use Prosa
+
+Prosa ships three strictly language-neutral CLIs backed by the ByteScan/LeafKit
+frontend (`fragments`), the Go generator (`gogen`), and the Bison/Yacc and PEG
+importers (`yaccimport`, `pegimport`):
+
+- `prosa check -in FILE [-select NAME | -entry-rule NAME] [-bindings FILE.json] [-choice-policy first|longest] [-lexical-only]`
+  validates a grammar (and optional host bindings) through both the frontend and
+  the Go generator without writing an output file. `-lexical-only` restricts
+  emission to pure ByteScan `class`/`pattern`/`token` declarations in a
+  metadata-free rootless fragment and is mutually exclusive with `-bindings`,
+  `-entry-rule`, and `-choice-policy` (see
+  [the Go generation specification](specs/go-generation.md)).
+- `prosa link FILE` combines an entry grammar and its imports into one flattened
+  Prosa source file on stdout.
+- `prosa generate-go -in FILE -out FILE.go -package NAME [-select NAME | -entry-rule NAME] [-bindings FILE.json] [-choice-policy first|longest] [-lexical-only]`
+  generates a deterministic ByteScan/LeafKit Go parser, host rule package, or
+  (with `-lexical-only`) pure ByteScan matcher package with zero LeafKit imports.
+- `yacc2prosa` (`cmd/yacc2prosa`) converts Bison/Yacc `.y`/`.yy` grammars into
+  rootless Prosa fragments, host bindings, and JSON conversion reports (see
+  [the Bison/Yacc importer guide](yaccimport.md)).
+- `peg2prosa` (`cmd/peg2prosa`) converts PEP 617-style `.gram` PEG grammars into
+  rootless Prosa fragments, host bindings, and JSON conversion reports (see
+  [the PEG importer guide](peg-import.md)).
+
+## Validate grammars
+
+Check a standalone grammar or a rootless host-bound fragment:
+
+```sh
+go run ./cmd/prosa check -in examples/assignments/assignments.prosa
+go run ./cmd/prosa check -in examples/fragments/counts.prosa
+go run ./cmd/prosa check -in examples/calls/call.prosa \
+  -select FunctionCall -bindings examples/calls/call.bindings.json
+go run ./cmd/prosa check -lexical-only -in examples/fragments/count.prosa -select Number
+```
+
+`check` exits 0 silently when validation succeeds. On failure it writes the
+defining-file grammar diagnostic (or bindings/usage error) to stderr and exits
+1 without creating or modifying any files.
+
+## Link grammar fragments
+
+Use a regular file for each grammar source. Put reusable declarations in
+`integer.prosa`:
+
+```prosa
+class Digit = 0-9
+token Integer = Digit+
+```
+
+Save the entry beside it as `counts.prosa`:
+
+```prosa
+language Counts
+import "./integer" as num
+root Count = num.Integer->value
+```
+
+Run `go run ./cmd/prosa link counts.prosa`. Standard output contains a single
+Prosa grammar with the resolved declarations. A backend can use `fragments.Link`
+or `fragments.Compile` to consume typed source-resolved expressions, canonical
+identities, and spans directly. Backends check `ValidationDeclarations` and emit
+active `Declarations`; `Tokens` supplies lexer precedence without reparsing
+source. Each backend checks its own supported expressions.
+
+To compile a rootless fragment from Go, select its public declaration
+explicitly:
+
+```go
+program, err := fragments.CompileFragment("count.prosa", "Count", map[string]string{
+    "Number": "token",
+})
+// program.Selected is Count; its Number reference identifies a host token.
+```
+
+[The executable Count example](../examples/fragments/example_test.go) compiles
+one shared fragment both through a diamond import and by direct selection. Run
+`go run ./cmd/prosa link examples/fragments/counts.prosa` to inspect its
+flattened standalone form. Each import retains a reference to its canonical file
+root, even when that file has no grammar root. The
+[frontend contract](specs/frontend.md) describes the AST, typed handoff, and
+diagnostics; [files and namespaces](specs/grammar.md#files-and-namespaces)
+describes the source syntax. Use `fragments.Compile` with `Options` when you
+need explicit parser budgets; `ReadWithLimits` provides the same control for one
+source snapshot. Repeat counts remain exact decimal strings in the IR, so
+backends choose their own numeric limits.
+
+## Generate Go
+
+Use `prosa generate-go` for standalone Go parsers and reusable host rules. See
+[the Go generation guide](generate-go.md) for runnable Assignments, shared
+fragment composition, and recursive `FunctionCall` examples, host bindings, and
+revision-pinned installation.
+
+## Verify changes
+
+Run `make check`. It verifies Go formatting (`gofmt`), vets Go code (`go vet`),
+and runs race-enabled Go tests (`go test -race -count=1 ./...`), including
+compiling and executing generated Go packages in temporary directories.

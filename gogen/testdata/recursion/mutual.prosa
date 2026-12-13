@@ -1,0 +1,2 @@
+node A = "(" B | Scalar
+node B = A ")"

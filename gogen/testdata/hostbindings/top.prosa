@@ -1,0 +1,4 @@
+language TSQLTop
+import "shared/count.prosa" as shared
+node WithTies = WithKeyword TiesKeyword
+root Top = TopKeyword "(" shared.Count->count ")" (WithTies->ties)?
