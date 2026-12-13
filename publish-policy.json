@@ -1,0 +1,14 @@
+{
+  "blocked_paths": [
+    "/.ai_review",
+    "/.ai_review/**",
+    "/.gitattributes",
+    "/docs/internal",
+    "/docs/internal/**"
+  ],
+  "published_branches": [
+    "main"
+  ],
+  "schema_version": 2,
+  "source_hash": "sha256:646f359aeb64c39e5705ad7a3d16db8842d1a56483ef52cdde7310b6dd2ca381"
+}
