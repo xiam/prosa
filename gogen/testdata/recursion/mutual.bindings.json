@@ -1,0 +1,6 @@
+{
+  "operands": {
+    "Scalar": {"kind": "node", "rule": "p.Make(\"scalar\", \"scalar\", p.Bind(\"value\", p.Tok(p.Kind(\"name\"))))"}
+  },
+  "rules": {"A": {}, "B": {}}
+}

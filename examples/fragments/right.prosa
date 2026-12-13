@@ -1,0 +1,3 @@
+// Rootless fragment importing the same Count node via explicit path and alias.
+import "./count.prosa" as shared
+node Right = shared.Count

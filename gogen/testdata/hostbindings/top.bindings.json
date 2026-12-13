@@ -1,0 +1,22 @@
+{
+  "prefix": "Prosa",
+  "imports": {"tree": "github.com/xiam/leafkit/tree"},
+  "operands": {
+    "Number": {"kind": "token", "rule": "p.Tok(p.Kind(\"Number\"))"},
+    "TopKeyword": {"kind": "token", "rule": "p.Drop(p.Tok(p.Kind(\"TopKeyword\")))"},
+    "WithKeyword": {"kind": "token", "rule": "p.Drop(p.Tok(p.Kind(\"WithKeyword\")))"},
+    "TiesKeyword": {"kind": "token", "rule": "p.Drop(p.Tok(p.Kind(\"TiesKeyword\")))"}
+  },
+  "rules": {
+    "Count": {"slot": "\"count\"", "kind": "tree.Kind(\"number\")", "guard": "positive", "exactToken": "Number"},
+    "WithTies": {"slot": "\"ties\"", "kind": "tree.Kind(\"ties\")", "requiredTokens": ["TiesKeyword"]},
+    "Top": {
+      "slot": "\"top\"", "kind": "tree.Kind(\"top\")",
+      "requireDirectCaptures": ["shared/count.prosa#Count"],
+      "fields": {
+        "count": {"operand": "Count", "shape": "required"},
+        "ties": {"operand": "WithTies", "shape": "optional"}
+      }
+    }
+  }
+}

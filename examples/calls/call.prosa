@@ -1,0 +1,8 @@
+// Rootless recursive fragment: nested function calls bound to host operands.
+// CallName (token) and Scalar (node) are supplied via call.bindings.json.
+node FunctionCall = {
+    CallName->name "("
+    ((FunctionCall | Scalar)->arguments
+        ("," (FunctionCall | Scalar)->arguments)*)?
+    ")"
+}

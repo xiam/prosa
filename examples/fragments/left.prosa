@@ -1,0 +1,3 @@
+// Rootless fragment importing the shared Count node using a bare module path.
+import "count"
+node Left = count.Count

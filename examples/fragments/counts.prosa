@@ -1,0 +1,5 @@
+// Standalone entry language importing a shared fragment through a diamond graph.
+language Counts
+import "left"
+import "right"
+root Counts = left.Left | right.Right
