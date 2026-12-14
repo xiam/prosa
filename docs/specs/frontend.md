@@ -8,12 +8,14 @@ The `fragments` package reads and resolves the Prosa grammar in
 
 `Read(source, input)` reads one UTF-8 snapshot without filesystem discovery.
 `tokenize` uses handwritten ByteScan rules for identifiers, integers, revision
-numbers, strings, comments, ASCII layout, punctuation and arrows. Keywords are
-whole identifiers. The fold prefix is recognized only when `i` touches a quote
-or opening bracket. Strings accept exactly the escapes listed in the grammar.
-Physical newlines delimit declarations; only an outer braced declaration body
-joins physical lines. Exact-repeat braces do not join an unbraced declaration.
-Comments and strings do not contribute braces.
+numbers, strings, Unicode class atoms (`\p{Name}`), comments, ASCII layout,
+punctuation and arrows. Keywords are whole identifiers. The fold prefix is
+recognized only when `i` touches a quote or opening bracket, and the ASCII fold
+prefix is recognized only when `ascii:` touches a quote or opening bracket. Strings accept
+exactly the escapes listed in the grammar. Physical newlines delimit
+declarations; only an outer braced declaration body joins physical lines.
+Exact-repeat braces do not join an unbraced declaration. Comments, strings, and
+Unicode class atoms do not contribute braces.
 
 `grammar` handwrites LeafKit productions for declarations, class members,
 lexical and node expressions, suffixes and captures. LeafKit recognizes the
@@ -52,8 +54,8 @@ own defining-file spans; their targets retain their own source IDs. The roots
 and imports implement LeafKit's `tree.Node` interface and support DAG traversal.
 
 The linker validates metadata, one entry root, duplicate declarations and
-namespaces, reference scope and declaration kinds, class scalars/ranges and
-nonempty node literals. It checks every parsed declaration, including unused
+namespaces, reference scope and declaration kinds, class scalars/ranges,
+supported Unicode class names and nonempty node literals. It checks every parsed declaration, including unused
 fragments. Import aliases are private to their defining file. Import cycles
 are rejected before publishing a program. `Diagnostic` identifies the defining
 source, physical line and byte position; an imported failure also includes the
@@ -83,12 +85,15 @@ External references have an empty identity file, `External = true` and the
 exact kind supplied in the external map. Only class, pattern, token, node and
 root kinds are accepted where permitted by the grammar.
 
-`Expr.Kind` is a typed tag for literal, scalar, range, reference, choice,
-sequence, group, inline class, complement, fold, optional, zero-or-more,
+`Expr.Kind` is a typed tag for literal, scalar, range, Unicode class
+(`unicode-class`), reference, choice,
+sequence, group, inline class, complement, fold, ASCII fold (`ascii-fold`), optional, zero-or-more,
 one-or-more, exact repetition, capture, single-token lookahead predicates
 (`lookahead-pos`, `lookahead-neg`), or operator-precedence expression nodes
 (`expr-body`, `expr-atom`, `expr-prefix`, `expr-infix`, `expr-postfix`). `Children` preserve operand order.
-Literals and scalars have decoded `Text`; a capture's text is its field name.
+Literals and scalars have decoded `Text`; a Unicode class's text is its
+validated case-sensitive category or property name (`UnicodeTable` exposes the
+shared table mapping); a capture's text is its field name.
 `Exact.Count` retains the exact unsigned decimal digits as a string, including
 leading zeros, without a machine-sized numeric conversion. Operator nodes carry
 `Power` (exact unsigned decimal digits), `Assoc` (`left`, `right`, or `nonassoc`
@@ -147,4 +152,11 @@ covers `skip` parsing, dependency activation, imported-skip inactivity,
 `Source()` round-tripping, reserved keyword enforcement, and invalid reference
 rejection. `TestExprDeclarationsAndReferences` covers `expr` syntax,
 contextual clause identifiers, `op-match` token restrictions, `expr` keyword
-reservation, and `Source()` round-tripping.
+reservation, and `Source()` round-tripping. `TestUnicodeTableMatchesStdlib`,
+`TestUnicodeClassParsingCompositionAndRoundTrip`, and
+`TestUnicodeClassDiagnostics` cover supported Unicode class table parity,
+composition, braced bodies, flattened-source round-tripping, and defining-file
+diagnostics (including through imports). `TestASCIIFoldParsingAndRoundTrip`,
+`TestASCIIFoldPreservesExistingIdentifiers`, and `TestASCIIFoldDiagnostics`
+cover `ascii:` parsing, IR spans, backward-compatible identifier boundaries,
+and defining-file diagnostics.

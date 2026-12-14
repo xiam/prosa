@@ -65,8 +65,9 @@ before joining the lines of a braced body. The literal `"//"` matches two slashe
 One logical line holds one declaration. After `=`, an opening brace on the
 same line starts a body. Inside it, treat physical line breaks between terms
 as spaces, including the break that ends a comment. Count braces in exact
-repetitions when locating the matching closing brace. Quoted strings and
-comments contribute no braces to this count. The closing brace ends the body.
+repetitions when locating the matching closing brace. Quoted strings,
+comments, and Unicode class atoms (`\p{Name}`) contribute no braces to this
+count. The closing brace ends the body.
 Blank lines and a final line without a line break are valid.
 
 ```ebnf
@@ -84,9 +85,9 @@ body{x}: x | "{" x "}"
 
 class_expr: member ("|" member)*
 member: "^" member | "@" reference | "(" class_expr ")" | "[" class_expr "]" | folded_class
-      | character ("-" character)?
+      | UNICODE_CLASS | character ("-" character)?
 character: BARE | STRING
-folded_class: FOLD (STRING | "[" class_expr "]")
+folded_class: (FOLD | ASCII_FOLD) (STRING | "[" class_expr "]")
 
 lex_expr: lex_seq ("|" lex_seq)*
 lex_seq: lex_term+
@@ -110,9 +111,11 @@ op_match: reference | STRING
 NAME: /(?!i(?=["\[]))(?!(?:language|version|import|as|class|pattern|token|skip|node|expr|root)(?![A-Za-z0-9_]))[A-Za-z_][A-Za-z0-9_]*/
 BARE: /[A-Za-z0-9]/
 FOLD: /i(?=["\[])/
+ASCII_FOLD: /ascii:(?=["\[])/
 UINT: /[0-9]+/
 VERSION: /[0-9]+\.[0-9]+\.[0-9]+/
 STRING: /"(?:[^"\\\r\n]|\\["\\nrt]|\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4})*"/
+UNICODE_CLASS: /\\p\{[A-Za-z_][A-Za-z0-9_]*\}/
 NL: /\r\n|\r|\n/
 %ignore /[ \t]+/
 %ignore /\/\/[^\r\n]*/
@@ -182,10 +185,46 @@ precedence. Complement excludes EOF because there is no symbol at EOF.
 The prefix `i` must touch the opening quote or bracket. Apply Unicode simple
 case folding by including all single-scalar equivalents of each member. Thus
 `i[a-z]` folds the range, while `i"a"-"z"` has an invalid range endpoint.
+The prefix `ascii:` must likewise touch the opening quote or bracket (leaving
+bare identifiers such as `a` or `ascii` followed by `"..."` or `[...]`
+unchanged as adjacent terms). `ascii:` applies ASCII-only case folding: for
+each member, ASCII letters `'a'-'z'` and `'A'-'Z'` fold strictly between their
+ASCII lower- and uppercase counterparts, while ASCII non-letters and all
+non-ASCII scalars (including Unicode simple-fold equivalents such as `U+212A`
+and `U+017F`, or accented letters such as `"é"`) match only themselves. In
+`ascii:[...]` and `ascii:"x"`, folding applies to the evaluated operand after
+resolving any inner `@Name`, `^`, or union; an outer complement (`^ascii:[a-z]`)
+complements the folded set, whereas an inner complement (`ascii:[^a]`) folds
+the complemented set. `ascii:"a"-"z"` has an invalid range endpoint, and
+`ascii:"ab"` or `ascii:""` in a class expression is invalid because a folded
+class literal must decode to one scalar.
+`\p{Name}` denotes a standard Unicode General Category or binary property class
+(case-sensitive). Supported General Categories are `C`, `Cc`, `Cf`, `Co`,
+`Cs`, `L`, `Ll`, `Lm`, `Lo`, `Lt`, `Lu`, `M`, `Mc`, `Me`, `Mn`, `N`,
+`Nd`, `Nl`, `No`, `P`, `Pc`, `Pd`, `Pe`, `Pf`, `Pi`, `Po`, `Ps`, `S`, `Sc`,
+`Sk`, `Sm`, `So`, `Z`, `Zl`, `Zp`, and `Zs`. Supported binary properties are
+`ASCII_Hex_Digit`, `Bidi_Control`, `Dash`, `Deprecated`, `Diacritic`,
+`Extender`, `Hex_Digit`, `Hyphen`, `IDS_Binary_Operator`,
+`IDS_Trinary_Operator`, `Ideographic`, `Join_Control`,
+`Logical_Order_Exception`, `Noncharacter_Code_Point`, `Other_Alphabetic`,
+`Other_Default_Ignorable_Code_Point`, `Other_Grapheme_Extend`,
+`Other_ID_Continue`, `Other_ID_Start`, `Other_Lowercase`, `Other_Math`,
+`Other_Uppercase`, `Pattern_Syntax`, `Pattern_White_Space`,
+`Prepended_Concatenation_Mark`, `Quotation_Mark`, `Radical`,
+`Regional_Indicator`, `STerm`, `Sentence_Terminal`, `Soft_Dotted`,
+`Terminal_Punctuation`, `Unified_Ideograph`, `Variation_Selector`, and
+`White_Space` (corresponding to the Go 1.23+ baseline subset of Go's
+`unicode.Categories` and `unicode.Properties`; membership follows the active
+Go toolchain's `unicode.Version` data). Unicode class atoms compose with `|`,
+`^`, `@Name`, `(...)`, `[...]`, and `i[...]`, and cannot serve as range
+endpoints (`a-\p{L}` and `\p{L}-z` are invalid).
 
 **Patterns, tokens and skips.** A bare name refers to a class or another pattern.
-A string matches its decoded contents in order. A folded string in a lexical
-expression matches each scalar using simple folding. An inline class consumes
+A string matches its decoded contents in order. A Unicode-folded string
+(`i"..."`) in a lexical expression matches each scalar using Unicode simple
+folding. An ASCII-folded string (`ascii:"..."`) matches each scalar in order
+using ASCII-only case folding (`'a'-'z'` ↔ `'A'-'Z'`, with all other ASCII and
+non-ASCII scalars matched literally). An inline class consumes
 one symbol. Postfix counts bind first, then sequence, then choice. Parentheses
 override precedence. `P{0}` matches the empty sequence. Each match starts at
 a fixed input position. Preserve every possible end needed by later terms.
@@ -275,8 +314,9 @@ plausible roots, and the language author can choose a descriptive node name.
 
 ## Scope and open areas
 
-The core grammar above covers class literals, ranges, references, union,
-complement, and folded operands; lexical choice, sequence, grouping, counts,
+The core grammar above covers class literals, ranges, Unicode general-category
+and property classes, references, union, complement, and folded operands;
+lexical choice, sequence, grouping, counts,
 and expression bodies; node expressions, captures, field shapes, named token
 terminals, and inline quoted token operands; `skip` trivia declarations;
 `expr` operator-precedence declarations; single-token lookahead predicates;

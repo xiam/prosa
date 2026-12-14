@@ -2,12 +2,42 @@ package gogen
 
 import (
 	"strconv"
+	"strings"
 	"unicode"
 
 	scan "github.com/xiam/bytescan"
 	"github.com/xiam/bytescan/rules/core"
 	f "github.com/xiam/prosa/fragments"
 )
+
+type asciiFoldSegment struct {
+	literal string
+	pair    string
+}
+
+func splitASCIIFoldLiteral(text string) []asciiFoldSegment {
+	var segs []asciiFoldSegment
+	var buf strings.Builder
+	flush := func() {
+		if buf.Len() > 0 {
+			segs = append(segs, asciiFoldSegment{literal: buf.String()})
+			buf.Reset()
+		}
+	}
+	for _, r := range text {
+		if r >= 'a' && r <= 'z' {
+			flush()
+			segs = append(segs, asciiFoldSegment{pair: string([]rune{r, r - ('a' - 'A')})})
+		} else if r >= 'A' && r <= 'Z' {
+			flush()
+			segs = append(segs, asciiFoldSegment{pair: string([]rune{r, r + ('a' - 'A')})})
+		} else {
+			buf.WriteRune(r)
+		}
+	}
+	flush()
+	return segs
+}
 
 // Construct the same pinned ByteScan combinators that the generated code uses.
 // Counts alone cannot predict ByteScan's composed-program limit. Each panic is
@@ -43,6 +73,12 @@ func (b *lexicalBuilder) class(d *f.Declaration, e *f.Expr) core.Class {
 		return core.RuneSet(e.Text)
 	case f.Range:
 		return core.RuneRange([]rune(e.Children[0].Text)[0], []rune(e.Children[1].Text)[0])
+	case f.UnicodeClass:
+		tbl, ok := f.UnicodeTable(e.Text)
+		if !ok {
+			panic("unknown Unicode class " + e.Text)
+		}
+		return core.UnicodeTables(tbl)
 	case f.Complement:
 		return b.class(d, e.Children[0]).Not()
 	case f.Fold:
@@ -55,6 +91,20 @@ func (b *lexicalBuilder) class(d *f.Declaration, e *f.Expr) core.Class {
 				if c(next) {
 					return true
 				}
+			}
+			return false
+		}
+	case f.ASCIIFold:
+		c := b.class(d, e.Children[0])
+		return func(r rune) bool {
+			if c(r) {
+				return true
+			}
+			if r >= 'a' && r <= 'z' {
+				return c(r - ('a' - 'A'))
+			}
+			if r >= 'A' && r <= 'Z' {
+				return c(r + ('a' - 'A'))
 			}
 			return false
 		}
@@ -106,6 +156,26 @@ func (b *lexicalBuilder) rule(d *f.Declaration, e *f.Expr) (result scan.Rule, er
 				return emptyLex(), nil
 			}
 			return core.LiteralIgnoreCase(e.Children[0].Text), nil
+		}
+		return core.Rune(b.class(d, e)), nil
+	case f.ASCIIFold:
+		if e.Children[0].Kind == f.Literal {
+			if e.Children[0].Text == "" {
+				return emptyLex(), nil
+			}
+			segs := splitASCIIFoldLiteral(e.Children[0].Text)
+			parts := make([]scan.Rule, 0, len(segs))
+			for _, seg := range segs {
+				if seg.pair != "" {
+					parts = append(parts, core.Rune(core.RuneSet(seg.pair)))
+				} else {
+					parts = append(parts, core.Literal(seg.literal))
+				}
+			}
+			if len(parts) == 1 {
+				return parts[0], nil
+			}
+			return core.Sequence(parts...), nil
 		}
 		return core.Rune(b.class(d, e)), nil
 	}

@@ -42,4 +42,6 @@ func(s *tokenSource)Read(mark p.Mark,_ p.Request)(p.Read,error){
  t:=s.tokens[i];return p.Read{Status:p.TokenReady, Token: t, Next:p.Mark{Byte:t.Span.End}},nil
 }
 func prosaEmptyLex()scan.Rule{return core.Optional(core.Rune(core.Class(func(rune)bool{return false})))}
-func prosaFold(c core.Class)core.Class{return func(r rune)bool{if c(r){return true};for v:=unicode.SimpleFold(r);v!=r;v=unicode.SimpleFold(v){if c(v){return true}};return false}}
+{{if .NeedFold}}func prosaFold(c core.Class)core.Class{return func(r rune)bool{if c(r){return true};for v:=unicode.SimpleFold(r);v!=r;v=unicode.SimpleFold(v){if c(v){return true}};return false}}
+{{end}}{{if .NeedASCIIFold}}func prosaASCIIFold(c core.Class)core.Class{return func(r rune)bool{if c(r){return true};if r>='a'&&r<='z'{return c(r-('a'-'A'))};if r>='A'&&r<='Z'{return c(r+('a'-'A'))};return false}}
+{{end}}

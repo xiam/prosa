@@ -82,12 +82,23 @@ go run ./cmd/prosa generate-go -lexical-only \
 ```
 
 This emits only `Prosa<Name>() core.Class` and `Prosa<Name>() scan.Rule`
-constructors with zero `leafkit/parser` or `leafkit/tree` imports, and emits
-`prosaFold` with a `unicode` import only when a folded class expression (either
-`i[...]` or a folded class literal like `class Folded = i"a"`) emits a call to
-`prosaFold` (folded pattern/token literals lower to `core.LiteralIgnoreCase`
-and omit `unicode`). Use `\xHH` / `\uHHHH` scalar escapes to express
-control-character ranges visibly.
+constructors with zero `leafkit/parser` or `leafkit/tree` imports, emits
+`prosaFold` only when a Unicode-folded class expression (either `i[...]` or a
+folded class literal like `class Folded = i"a"`) emits a call to `prosaFold`,
+emits `prosaASCIIFold` only when an ASCII-folded class expression (either
+`ascii:[...]` or `class Folded = ascii:"a"`) emits a call to `prosaASCIIFold`,
+and imports `"unicode"` only when the emission closure lowers a Unicode class
+(`\p{Name}` -> `core.UnicodeTables(unicode.<Name>)`) or `prosaFold`.
+Unicode-folded pattern/token literals (`i"..."`) lower to
+`core.LiteralIgnoreCase`; ASCII-folded pattern/token literals (`ascii:"..."`)
+lower directly to pure ByteScan `core.Rune(core.RuneSet(...))` / `core.Literal`
+/ `core.Sequence` matchers without `"unicode"` or `core.LiteralIgnoreCase`, and
+ASCII-folded classes (`ascii:[...]` / `ascii:"a"`) lower to `prosaASCIIFold`
+without importing `"unicode"`.
+Use `\xHH` / `\uHHHH` scalar escapes to express control-character ranges
+visibly, and `\p{Name}` (such as `\p{L}`, `\p{Nd}`, `\p{Nl}`, `\p{Mn}`,
+`\p{Mc}`, `\p{Pc}`, `\p{Other_ID_Start}`, `\p{Other_ID_Continue}`) for standard
+Unicode general categories and properties.
 
 Bind inherited host rules explicitly. For `root Name = InheritedName | QuotedName`,
 the external `InheritedName` can have kind `node` and rule expression `inherited`.
