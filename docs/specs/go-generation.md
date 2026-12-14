@@ -38,14 +38,23 @@ selected emission closure are not rejected by the lexical-only kind restriction.
 With `-select Name` it emits `Name` and its transitive lexical dependencies;
 without `-select` it emits all entry lexical declarations and their dependencies
 in deterministic declaration order. Output contains only pure ByteScan `core.Class` and `scan.Rule` constructors
-(plus `prosaEmptyLex` only when an empty matcher such as `{0}` or `""` is
-lowered, and `prosaFold` with `unicode` import only when a folded class
-expression — whether `i[...]` or a folded class literal such as
-`class Folded = i"a"` — emits a call to `prosaFold`; folded pattern/token
-literals like `pattern Folded = i"a"` lower to `core.LiteralIgnoreCase` and
-omit `unicode`), with zero `leafkit/parser` or `leafkit/tree` imports and no
-`Node`, `Builders`, `Tokens`, `Lexer`, `Grammar`, or `Parse` symbols. Existing
-invocations without `-lexical-only` remain byte-identical.
+(plus `prosaEmptyLex` only when an empty matcher such as `{0}`, `""`, `i""`, or
+`ascii:""` is lowered, `prosaFold` only when a Unicode-folded class expression
+— whether `i[...]` or a folded class literal such as `class Folded = i"a"` —
+emits a call to `prosaFold`, `prosaASCIIFold` only when an ASCII-folded class
+expression — whether `ascii:[...]` or `class Folded = ascii:"a"` — emits a call
+to `prosaASCIIFold`, and the `"unicode"` import only when the emission closure
+lowers a Unicode class atom `\p{Name}` to `core.UnicodeTables(unicode.<Name>)`
+or emits `prosaFold`; Unicode-folded pattern/token literals `i"a"` lower to
+`core.LiteralIgnoreCase`, while ASCII-folded pattern/token literals
+`ascii:"..."` lower directly to pure ByteScan `core.Rune(core.RuneSet(...))` /
+`core.Literal(...)` / `core.Sequence(...)` matchers with neither `"unicode"`
+nor `core.LiteralIgnoreCase`), with zero `leafkit/parser` or
+`leafkit/tree` imports and no `Node`, `Builders`, `Tokens`, `Lexer`, `Grammar`,
+or `Parse` symbols. Standalone mode likewise emits `prosaFold` only when a
+Unicode-folded class is lowered, emits `prosaASCIIFold` only when an
+ASCII-folded class is lowered, and imports `"unicode"` only when the emission
+closure lowers a Unicode class (`\p{Name}`) or `prosaFold`.
 
 Every entry declaration, including unused ones, and all declarations it depends
 on are validated before rendering. Unused imported declarations outside this
@@ -256,9 +265,13 @@ scope, API binding, lexer-sentinel and frontend-compatibility regressions.
 
 ## Implemented coverage and limits
 
-Standalone generation supports the modern grammar's classes (ranges, union,
-complement, folding and references), lexical strings (including `\xHH` and
-`\uHHHH` scalar escapes) and groups, sequence,
+Standalone generation supports the modern grammar's classes (ranges, Unicode
+general-category and property classes `\p{Name}` lowered to
+`core.UnicodeTables(unicode.<Name>)` via the same `fragments.UnicodeTable`
+mapping used by frontend and ByteScan validation, union, complement, Unicode
+folding `i`, ASCII-only folding `ascii:`, and references), lexical strings
+(including `\xHH` and `\uHHHH` scalar escapes, Unicode-folded `i"..."`, and
+ASCII-folded `ascii:"..."`) and groups, sequence,
 choice, counts, tokens, skips, nodes, single-token positive `&` and negative `!`
 lookahead predicates (lowered to LeafKit `p.At`/`p.Not`, contributing zero
 consumption in recursion, `expr` atom, repetition, and `exactToken` proofs), `expr` operator-precedence declarations

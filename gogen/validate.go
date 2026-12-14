@@ -152,9 +152,9 @@ func (g *generator) measureExpression(e *f.Expr, mode, operand string, bounds ma
 			return interval{0, unbounded}
 		}
 		return bounds[r.Identity]
-	case f.Scalar, f.Range, f.Complement, f.InlineClass, f.Fold:
+	case f.Scalar, f.Range, f.UnicodeClass, f.Complement, f.InlineClass, f.Fold, f.ASCIIFold:
 		if mode == "lex" {
-			if e.Kind == f.Fold && e.Children[0].Kind == f.Literal {
+			if (e.Kind == f.Fold || e.Kind == f.ASCIIFold) && e.Children[0].Kind == f.Literal {
 				return g.measureExpression(e.Children[0], mode, operand, bounds)
 			}
 			return interval{1, 1}
@@ -420,6 +420,12 @@ func (g *generator) validate() error {
 				n, e2 := strconv.Atoi(e.Count)
 				if e2 != nil || n > 1000 {
 					err = g.fail(d, e, "unsupported exact count: expected 0..1000")
+					return
+				}
+			}
+			if e.Kind == f.UnicodeClass && !node {
+				if _, ok := f.UnicodeTable(e.Text); !ok {
+					err = g.fail(d, e, "unknown Unicode class %q", e.Text)
 					return
 				}
 			}

@@ -216,6 +216,39 @@ func decodeStringLiteral(raw string) (string, error) {
 	}
 	return out.String(), nil
 }
+func unicodeClassRule(s scan.Symbol) (scan.Rule, scan.State) {
+	if s.IsEOF() || s.Rune() != '\\' {
+		return nil, scan.StateReject
+	}
+	return func(s scan.Symbol) (scan.Rule, scan.State) {
+		if s.IsEOF() || s.Rune() != 'p' {
+			return nil, scan.StateReject
+		}
+		return func(s scan.Symbol) (scan.Rule, scan.State) {
+			if s.IsEOF() || s.Rune() != '{' {
+				return nil, scan.StateReject
+			}
+			return func(s scan.Symbol) (scan.Rule, scan.State) {
+				if s.IsEOF() || !identifierStart(s.Rune()) {
+					return nil, scan.StateReject
+				}
+				return unicodeClassTail, scan.StateContinue
+			}, scan.StateContinue
+		}, scan.StateContinue
+	}, scan.StateContinue
+}
+func unicodeClassTail(s scan.Symbol) (scan.Rule, scan.State) {
+	if s.IsEOF() {
+		return nil, scan.StateReject
+	}
+	if s.Rune() == '}' {
+		return nil, scan.StateAccept
+	}
+	if identifierPart(s.Rune()) {
+		return unicodeClassTail, scan.StateContinue
+	}
+	return nil, scan.StateReject
+}
 func commentRule(s scan.Symbol) (scan.Rule, scan.State) {
 	if s.Rune() != '/' || s.IsEOF() {
 		return nil, scan.StateReject
@@ -277,6 +310,8 @@ func tokenize(source, input string) ([]p.Token, error) {
 	lx.MustAddRule("version-number", core.Sequence(digits, core.Literal("."), digits, core.Literal("."), digits))
 	lx.MustAddRule("uint", digits)
 	lx.MustAddRule("string", stringRule)
+	lx.MustAddRule("unicode-class", unicodeClassRule)
+	lx.MustAddRule("ascii-fold", core.Literal("ascii:"))
 	lx.MustAddRule("nl", core.AnyLiteral("\r\n", "\r", "\n"))
 	lx.MustAddRule("->", core.Literal("->"))
 	for _, r := range "=.|@^()[]{}?*+-;&!" {
@@ -301,12 +336,19 @@ func tokenize(source, input string) ([]p.Token, error) {
 			msg := "unexpected character"
 			if raw == "\"" {
 				msg = "unterminated or invalid string"
+			} else if raw == "\\" && strings.HasPrefix(input[at:], "\\p") {
+				msg = "invalid or unterminated Unicode class"
 			}
 			return nil, syntaxError(source, input, at, msg)
 		}
 		if k == "string" {
 			if _, err := decodeStringLiteral(raw); err != nil {
 				return nil, syntaxError(source, input, at, "%s", err)
+			}
+		}
+		if k == "ascii-fold" {
+			if at+len(raw) >= len(input) || (input[at+len(raw)] != '"' && input[at+len(raw)] != '[') {
+				return nil, syntaxError(source, input, at, "ascii: prefix must immediately precede a string or class")
 			}
 		}
 		if k == "name" {
@@ -369,8 +411,10 @@ func grammar() p.Grammar {
 	rules["class-group"] = makeRule("group", p.Seq(tok("("), ref("class-choice"), tok(")")))
 	rules["inline-class"] = makeRule("inline-class", p.Seq(tok("["), ref("class-choice"), tok("]")))
 	rules["fold"] = makeRule("fold", p.Seq(tok("fold"), choice(ref("literal"), ref("inline-class"))))
+	rules["ascii-fold"] = makeRule("ascii-fold", p.Seq(tok("ascii-fold"), choice(ref("literal"), ref("inline-class"))))
+	rules["unicode-class"] = makeRule("unicode-class", tok("unicode-class"))
 	rules["complement"] = makeRule("complement", p.Seq(tok("^"), ref("member")))
-	rules["member"] = choice(ref("complement"), ref("class-reference"), ref("class-group"), ref("inline-class"), ref("fold"), ref("range"))
+	rules["member"] = choice(ref("complement"), ref("class-reference"), ref("class-group"), ref("inline-class"), ref("fold"), ref("ascii-fold"), ref("unicode-class"), ref("range"))
 	rules["class-choice"] = makeRule("choice", p.Seq(ref("member"), p.Many(p.Seq(tok("|"), ref("member")))))
 	rules["count"] = choice(makeRule("optional", tok("?")), makeRule("zero-or-more", tok("*")), makeRule("one-or-more", tok("+")), makeRule("exact", p.Seq(tok("{"), tok("uint"), tok("}"))))
 	rules["capture"] = makeRule("capture", p.Seq(tok("->"), tok("name")))
@@ -378,7 +422,7 @@ func grammar() p.Grammar {
 		atom := []p.Rule{ref("literal"), ref("reference"), makeRule("group", p.Seq(tok("("), ref(mode+"-choice"), tok(")")))}
 		suffix := ref("count")
 		if mode == "lex" {
-			atom = append(atom, ref("inline-class"), ref("fold"))
+			atom = append(atom, ref("inline-class"), ref("fold"), ref("ascii-fold"))
 			rules[mode+"-term"] = makeRule("term", p.Seq(choice(atom...), p.Opt(suffix)))
 		} else {
 			rules["node-atom"] = choice(atom...)

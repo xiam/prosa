@@ -16,6 +16,7 @@ const (
 	Literal       ExprKind = "literal"
 	Scalar        ExprKind = "scalar"
 	Range         ExprKind = "range"
+	UnicodeClass  ExprKind = "unicode-class"
 	ReferenceExpr ExprKind = "reference"
 	Choice        ExprKind = "choice"
 	Sequence      ExprKind = "sequence"
@@ -23,6 +24,7 @@ const (
 	InlineClass   ExprKind = "inline-class"
 	Complement    ExprKind = "complement"
 	Fold          ExprKind = "fold"
+	ASCIIFold     ExprKind = "ascii-fold"
 	Optional      ExprKind = "optional"
 	ZeroOrMore    ExprKind = "zero-or-more"
 	OneOrMore     ExprKind = "one-or-more"
@@ -49,7 +51,8 @@ type Reference struct {
 }
 
 // Expr is the typed, source-resolved generator input. Text is decoded for
-// literals/scalars, the capture name for Capture, and empty for other operators.
+// literals/scalars, the capture name for Capture, the Unicode class name for
+// UnicodeClass, and empty for other operators.
 // Exact.Count preserves unsigned decimal source digits; Children preserve order.
 type Expr struct {
 	Kind      ExprKind
@@ -179,6 +182,14 @@ func convertIn(n *Syntax, m *module, d *decl, external map[string]string, inClas
 			result.Span = e.Span
 		}
 		return result, err
+	case "unicode-class":
+		raw := n.Tokens[0].Text
+		name := raw[3 : len(raw)-1]
+		if _, ok := UnicodeTable(name); !ok {
+			return fail("unknown Unicode class %q", name)
+		}
+		e.Text = name
+		return e, nil
 	case "literal", "scalar":
 		t := n.Tokens[0]
 		e.Text = t.Text
@@ -201,7 +212,7 @@ func convertIn(n *Syntax, m *module, d *decl, external map[string]string, inClas
 		}
 		e.Children = append(e.Children, v)
 	}
-	if kind == "fold" && inClass && e.Children[0].Kind == Literal && utf8.RuneCountInString(e.Children[0].Text) != 1 {
+	if (kind == "fold" || kind == "ascii-fold") && inClass && e.Children[0].Kind == Literal && utf8.RuneCountInString(e.Children[0].Text) != 1 {
 		return fail("expected one scalar in folded class literal")
 	}
 	if kind == "range" {

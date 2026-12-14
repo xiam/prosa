@@ -36,6 +36,14 @@ func {{.RegisterName}}(rules map[string]p.Rule{{.RegisterParameters}}) error {
   return false
  }
 }
+{{end}}{{if .NeedASCIIFold}}func prosaASCIIFold(c core.Class) core.Class {
+ return func(r rune) bool {
+  if c(r) { return true }
+  if r >= 'a' && r <= 'z' { return c(r - ('a' - 'A')) }
+  if r >= 'A' && r <= 'Z' { return c(r + ('a' - 'A')) }
+  return false
+ }
+}
 {{end}}{{end}}
 {{if .Standalone}}
 {{.Runtime}}

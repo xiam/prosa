@@ -34,26 +34,28 @@ type measureKey struct {
 	mode, operand string
 }
 type generator struct {
-	declarationIndex  map[f.Identity]*f.Declaration
-	constantProofs    map[string]map[f.Identity]interval
-	recursive         map[f.Identity]bool
-	hasRecursion      bool
-	measurements      map[measureKey]interval
-	p                 *f.Program
-	options           Options
-	rules             map[f.Identity]RuleBinding
-	autoBound         map[f.Identity]bool
-	names             map[f.Identity]string
-	declarations      []*f.Declaration
-	literals          []string
-	literalSet        map[string]bool
-	imports           map[string]string
-	usedCore          bool
-	usedMath          bool
-	usedProsaEmptyLex bool
-	usedProsaFold     bool
-	currentDecl       f.Identity
-	declUsedMath      map[f.Identity]bool
+	declarationIndex   map[f.Identity]*f.Declaration
+	constantProofs     map[string]map[f.Identity]interval
+	recursive          map[f.Identity]bool
+	hasRecursion       bool
+	measurements       map[measureKey]interval
+	p                  *f.Program
+	options            Options
+	rules              map[f.Identity]RuleBinding
+	autoBound          map[f.Identity]bool
+	names              map[f.Identity]string
+	declarations       []*f.Declaration
+	literals           []string
+	literalSet         map[string]bool
+	imports            map[string]string
+	usedCore           bool
+	usedMath           bool
+	usedUnicode        bool
+	usedProsaEmptyLex  bool
+	usedProsaFold      bool
+	usedProsaASCIIFold bool
+	currentDecl        f.Identity
+	declUsedMath       map[f.Identity]bool
 }
 type emitted struct{ Name, Parameters, Result, Body string }
 type tokenModel struct {
@@ -71,6 +73,7 @@ type fileModel struct {
 	LexicalOnly        bool
 	NeedEmptyLex       bool
 	NeedFold           bool
+	NeedASCIIFold      bool
 	Runtime            string
 	RegisterName       string
 	RegisterParameters string
@@ -285,13 +288,17 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 			m.NeedFold = true
 			needCore = true
 		}
+		if g.usedProsaASCIIFold {
+			m.NeedASCIIFold = true
+			needCore = true
+		}
 		if needScan {
 			g.imports["scan"] = "github.com/xiam/bytescan"
 		}
 		if needCore {
 			g.imports["core"] = "github.com/xiam/bytescan/rules/core"
 		}
-		if m.NeedFold {
+		if m.NeedFold || g.usedUnicode {
 			g.imports["unicode"] = "unicode"
 		}
 	} else if options.Bindings == nil {
@@ -309,6 +316,12 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 		for i, lit := range g.literals {
 			m.Tokens = append(m.Tokens, tokenModel{Internal: fmt.Sprintf("$literal%d", i), Public: fmt.Sprintf("$literal%d", i), Rule: "core.Literal(" + strconv.Quote(lit) + ")"})
 		}
+		if g.usedProsaFold {
+			m.NeedFold = true
+		}
+		if g.usedProsaASCIIFold {
+			m.NeedASCIIFold = true
+		}
 		rt, err := template.New("runtime").Parse(runtimeTemplate)
 		if err != nil {
 			return nil, err
@@ -323,8 +336,11 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 		} else if isParserRuleKind(selected.Kind) {
 			m.Start = g.names[selected.ID] + "()"
 		}
-		for alias, path := range map[string]string{"fmt": "fmt", "io": "io", "sort": "sort", "strings": "strings", "unicode": "unicode", "utf8": "unicode/utf8", "scan": "github.com/xiam/bytescan", "core": "github.com/xiam/bytescan/rules/core", "p": "github.com/xiam/leafkit/parser", "tree": "github.com/xiam/leafkit/tree"} {
+		for alias, path := range map[string]string{"fmt": "fmt", "io": "io", "sort": "sort", "strings": "strings", "utf8": "unicode/utf8", "scan": "github.com/xiam/bytescan", "core": "github.com/xiam/bytescan/rules/core", "p": "github.com/xiam/leafkit/parser", "tree": "github.com/xiam/leafkit/tree"} {
 			g.imports[alias] = path
+		}
+		if m.NeedFold || g.usedUnicode {
+			g.imports["unicode"] = "unicode"
 		}
 	} else {
 		g.imports["p"] = "github.com/xiam/leafkit/parser"
@@ -923,11 +939,18 @@ func (g *generator) class(e *f.Expr) string {
 	case f.Range:
 		g.usedCore = true
 		return fmt.Sprintf("core.RuneRange(%s, %s)", strconv.QuoteRune([]rune(e.Children[0].Text)[0]), strconv.QuoteRune([]rune(e.Children[1].Text)[0]))
+	case f.UnicodeClass:
+		g.usedCore = true
+		g.usedUnicode = true
+		return "core.UnicodeTables(unicode." + e.Text + ")"
 	case f.Complement:
 		return "(" + c[0] + ").Not()"
 	case f.Fold:
 		g.usedProsaFold = true
 		return "prosaFold(" + c[0] + ")"
+	case f.ASCIIFold:
+		g.usedProsaASCIIFold = true
+		return "prosaASCIIFold(" + c[0] + ")"
 	case f.Choice:
 		s := c[0]
 		for _, v := range c[1:] {
@@ -950,9 +973,29 @@ func (g *generator) lex(e *f.Expr) string {
 		g.usedCore = true
 		return "core.Rune(" + g.class(e.Children[0]) + ")"
 	}
-	if e.Kind == f.Fold && e.Children[0].Kind != f.Literal {
+	if (e.Kind == f.Fold || e.Kind == f.ASCIIFold) && e.Children[0].Kind != f.Literal {
 		g.usedCore = true
 		return "core.Rune(" + g.class(e) + ")"
+	}
+	if e.Kind == f.ASCIIFold && e.Children[0].Kind == f.Literal {
+		if e.Children[0].Text == "" {
+			g.usedProsaEmptyLex = true
+			return "prosaEmptyLex()"
+		}
+		g.usedCore = true
+		segs := splitASCIIFoldLiteral(e.Children[0].Text)
+		parts := make([]string, 0, len(segs))
+		for _, seg := range segs {
+			if seg.pair != "" {
+				parts = append(parts, "core.Rune(core.RuneSet("+strconv.Quote(seg.pair)+"))")
+			} else {
+				parts = append(parts, "core.Literal("+strconv.Quote(seg.literal)+")")
+			}
+		}
+		if len(parts) == 1 {
+			return parts[0]
+		}
+		return call("core.Sequence", parts)
 	}
 	var c []string
 	for _, ch := range e.Children {
