@@ -1,0 +1,9 @@
+token Name = [a-z]+
+skip Layout = " "+
+
+node Statement = Name->assigned "=" Name->value | Name->callee "(" ")"
+node Suffix = (Name->short | Name->long "(") "(" ")"
+node Tie = Name->first | Name->second
+node Fields = (Name->items "=" Name | Name->items "," Name->items)* ("!" Name->note)?
+
+node Example = Statement | Suffix | Tie | Fields

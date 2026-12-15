@@ -1,0 +1,5 @@
+node Statement = Name->assigned "=" Name->value | Name->callee "(" ")"
+node Suffix = (Name->short | Name->long "(") "(" ")"
+node Tie = Name->first | Name->second
+
+node Example = Statement | Suffix | Tie

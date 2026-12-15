@@ -1,97 +1,69 @@
-# Prosa
+# Prosa — Parse Anything
 
-Prosa describes how text becomes an abstract syntax tree (AST). It parses
-`.prosa` grammars with ByteScan and LeafKit into a resolved, target-agnostic
-intermediate representation (`fragments`) and generates ByteScan/LeafKit Go
-parsers, host-bound grammar rules, and pure ByteScan `-lexical-only` matchers
-(`gogen`). It also ships strictly language-neutral grammar importers for
-Bison/Yacc (`yacc2prosa`) and PEP 617-style PEG (`peg2prosa`) grammars.
-Additional target languages are planned as future backends over the same IR.
+Describe the language you want to read. Prosa turns your rules into a Go
+parser that builds a syntax tree.
 
-## Grammar syntax
+## Read an assignment
 
-In Prosa, `//` starts a line comment, `class` matches single characters,
-`pattern` combines lexical matches, `token` identifies leaves, `skip` discards
-trivia (whitespace or comments), and `node` assembles leaves and child nodes
-into a tree. A standalone language declares `language` and one `root`; a
-reusable fragment omits both and can be imported or compiled directly with
-`-select`.
+Suppose you want to read `color=blue`. The two words look alike. Their
+positions tell you which one names the setting and which one gives its value.
 
-### Standalone language
+Save this grammar as `assignment.prosa` in the repository root.
 
 ```prosa
-// Standalone language grammar with lexical and syntax rules.
 language Assignments
 
 class Letter = a-z | A-Z
 pattern Word = Letter+
 token Name = Word
 
-// Capture Name leaves into named fields on the root node.
 root Assignment = Name->target "=" Name->value
 ```
 
-For `x=y`, this grammar describes an `Assignment` with two `Name` leaves:
-`target` holds `x` and `value` holds `y`. The inline `"="` matches the
-separator.
+A `Word` contains one or more letters. The last line names the two parts
+of the assignment. For `color=blue`, the resulting syntax tree looks like this:
 
-### Reusable fragment
-
-```prosa
-// Rootless fragment: no language or root header; importable or selected via -select.
-token Number = [0-9]+
-node Count = Number->value
+```text
+Assignment
+  target  Name "color"
+  value   Name "blue"
 ```
 
-Another grammar can import that fragment (`import "./count.prosa" as shared`)
-and reference `shared.Count`, or a host project can compile it directly with
-`prosa generate-go -select Count` (see
-[examples/fragments/count.prosa](examples/fragments/count.prosa) and
-[examples/calls/call.prosa](examples/calls/call.prosa)). See the
-[grammar specification](docs/specs/grammar.md) for the formal syntax and design
-rationale.
+The grammar matches the equals sign without keeping it as a field.
+It accepts one assignment. Numbers, spaces and lists of assignments are
+outside these rules.
 
-## Quick start
+## Check the grammar
 
-Install Go 1.23 or later. From the module root:
+With Go 1.23 or later, run this command from the repository root.
 
 ```sh
-# Validate a standalone grammar or a rootless host-bound fragment
-go run ./cmd/prosa check -in examples/assignments/assignments.prosa
-go run ./cmd/prosa check -in examples/fragments/counts.prosa
-go run ./cmd/prosa check -in examples/calls/call.prosa \
-  -select FunctionCall -bindings examples/calls/call.bindings.json
-
-# Link imports into a flattened standalone grammar
-go run ./cmd/prosa link examples/fragments/counts.prosa
-
-# Generate a standalone ByteScan/LeafKit Go parser
-mkdir -p build/assignments
-go run ./cmd/prosa generate-go \
-  -in examples/assignments/assignments.prosa \
-  -out build/assignments/parser.go -package assignments
-
-# Check or generate pure ByteScan lexical matchers (zero LeafKit imports)
-go run ./cmd/prosa check -lexical-only -in examples/fragments/count.prosa -select Number
-
-# Convert minimal Bison/Yacc and PEG grammars into rootless Prosa fragments
-mkdir -p build/importers
-printf '%%token ID\n%%%%\nstart: ID ;\n%%%%\n' > build/importers/sample.y
-go run ./cmd/yacc2prosa -in build/importers/sample.y -roots start -out build/importers/sample_yacc.prosa
-printf 'start: NAME ENDMARKER\n' > build/importers/sample.gram
-go run ./cmd/peg2prosa -in build/importers/sample.gram -roots start -out build/importers/sample_peg.prosa
+go run ./cmd/prosa check -in assignment.prosa
 ```
 
-Generated Go files are deterministic build artifacts that depend on ByteScan
-v0.7.0 and LeafKit v0.1.1 (or ByteScan v0.7.0 only with `-lexical-only`), with
-no runtime dependency on Prosa. Never hand-edit generated output.
+A successful check exits silently. It validates the grammar itself.
+To read input, [generate a Go parser](docs/generate-go.md). That guide
+uses a [larger grammar](examples/assignments/assignments.prosa) that
+accepts lists such as `x=12,y=x` and calls the first field `name`.
 
-Run `make check` to validate formatting, run `go vet`, and execute race-enabled
-tests (including compiling and running generated Go packages). See
-[the usage guide](docs/usage.md), [the Go generation guide](docs/generate-go.md),
-[the Bison/Yacc importer guide](docs/yaccimport.md),
-[the PEG importer guide](docs/peg-import.md),
-and [the specifications](docs/specs/README.md) for details and current limits.
+Generated parsers use [ByteScan](https://github.com/xiam/bytescan) and
+[LeafKit](https://github.com/xiam/leafkit). Your application can use the
+generated Go package without installing Prosa. Change the grammar and
+regenerate the code whenever the rules change.
+
+## Where to go next
+
+- [Reuse part of a grammar](docs/usage.md) by importing a fragment or
+  selecting a rule for a host application.
+- [Generate lexical matchers](docs/generate-go.md) with `-lexical-only`
+  when you need ByteScan rules without a parse tree.
+- Import an existing [Bison/Yacc grammar](docs/yaccimport.md),
+  [Lemon grammar](docs/lemon-import.md), or
+  [PEG grammar](docs/peg-import.md).
+- Read the [grammar specification](docs/specs/grammar.md) for exact syntax
+  and the [specifications index](docs/specs/README.md) for current limits.
+
+Run `make check` before contributing a change.
 
 ## License
 

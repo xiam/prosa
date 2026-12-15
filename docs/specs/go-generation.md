@@ -118,6 +118,48 @@ or any downstream parser package at runtime. `TestAssignments`,
 exercise captures, tie priority, maximal munch, lexical backtracking ends,
 folding, complements, zero-length lexical components and decimal exact counts.
 
+## Choice configuration
+
+The [grammar choice contract](grammar.md#node-choice-and-commitment)
+describes local commitment, rollback and complete parse success. The generator
+selects the policy for each multi-arm parser choice from its enclosing
+declaration.
+
+1. With host bindings, take the declaration's explicit `rules` entry when
+   present. An omitted declaration uses `defaultRules` if configured. These
+   are whole-entry defaults. An explicit entry with no `choicePolicy` inherits
+   the global option even when `defaultRules` names a policy.
+2. Use the selected binding's nonempty `choicePolicy`, or fall back to
+   `-choice-policy` / `Options.ChoicePolicy`. With neither, use `first`.
+   Standalone generation uses only the global option and the built-in default.
+
+A binding's `lookahead` supplies a nonnegative accepted-token budget for
+`first` choices in that declaration. Zero or omission uses one token.
+A positive budget on a binding that emits a multi-arm `longest` choice is
+invalid. Setting both to nondefault values explicitly on `defaultRules` is
+invalid even if that configuration is unused. Unbounded lookahead is itself
+exclusive with a positive budget or effective `longest`. Under
+`unboundedLookahead: true`, a failed trial can roll back across its accepted
+token prefix up to the parser's overall work limits. Success still commits.
+The setting also allows rollback of a failed `?` operand or a failed
+additional `*` or `+` iteration. The initial `+` operand remains mandatory.
+These settings govern parser choices and the specified repetition attempts.
+The `&` and `!` predicates still test one significant token.
+
+The standalone builder publishes captures from the retained reading in
+`Node.Fields`. Failed or discarded trials contribute no values. Each field,
+including a required field, uses a slice. A missing map key and an empty
+slice both yield zero values. Host builders receive retained capture parts
+and define their own representation. The backend validates declared field
+shapes against the grammar's structural paths, including shadowed alternatives.
+A capture of a choice yielding one child retains its concrete kind.
+
+`TestChoicePolicyLongestAndCompatibility`, `TestConfigureFirstWithLookahead`,
+`TestUnboundedLookaheadRuntimeRollback` and the
+[runnable choice example](../../examples/choices/example_test.go)
+check these settings, including byte-identical Go output for the default and
+explicit `first`.
+
 ## Typed host bindings
 
 `-bindings FILE.json` emits only host `p.Rule` functions. The host supplies
@@ -306,12 +348,9 @@ direct-value cardinality alongside operator reductions). When an `expr`
 declaration is selected directly as a standalone entry point, the generated
 `Parse` wraps it in a root node while keeping the emitted rule function itself a
 reusable `p.Expr` rule. Both standalone consuming node/root recursion and the rootless
-recursive host slice are specified below. Node alternatives default to ordered
-LeafKit `p.First` choice (omitting `-choice-policy` and `choicePolicy` preserves
-byte-identical output); passing `-choice-policy longest` (or `Options.ChoicePolicy:
-"longest"` / `RuleBinding.ChoicePolicy: "longest"`) emits `p.Longest` so
-prefix-sharing alternatives resolve without manual reordering. Parser work uses finite
-LeafKit default limits. This CLI does not yet expose limit flags, streaming
+recursive host slice are specified below. See
+[choice configuration](#choice-configuration) for global options and binding
+overrides. Parser work uses finite LeafKit default limits. This CLI does not yet expose limit flags, streaming
 sessions, error recovery, generated concrete struct types or stable generated
 API compatibility across Prosa revisions.
 

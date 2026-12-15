@@ -1,0 +1,7 @@
+language Recognition
+token Tag = "猫"
+token Word = [\p{L}]+
+token Serial = [0-9]+ "0"
+token Blank = " "
+skip Layout = " "+
+root Line = &"猫" "猫" Blank Word->word !Word Serial->serial "。"?
