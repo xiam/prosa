@@ -16,11 +16,61 @@ Use `assignments.Parse("input", "x=12,y=x")` to get a `File` AST root. Its
 `name` and `value`. Invalid input returns an error. Whitespace and comments are skipped automatically
 when declared with `skip Name = <lex_expr>` (while preserving exact UTF-8 byte
 spans on remaining tokens), or consumed explicitly when declared as `token`.
-Standalone grammars also support consuming direct and mutual node/root recursion
-and `-choice-policy longest` (emitting LeafKit `p.Longest` instead of default
-`p.First` for prefix-sharing alternatives). Regenerating replaces the selected
+Standalone grammars also support consuming direct and mutual node/root
+recursion. A parser literal under `{0}` still adds a scanner matcher.
+See [resolution and matching](specs/grammar.md#resolution-and-matching) for examples.
+
+Regenerating replaces the selected
 output file deterministically; edit the `.prosa` source or generator templates,
 then regenerate.
+
+For standalone parsing, ensure the selected grammar supplies at least one
+token, skip or inline literal matcher. Generation can succeed without one,
+but both `Tokens` and `Parse` then return
+[`bytescan.ErrNoRules`](specs/grammar.md#failure-categories) on empty input.
+
+Generate the multilingual [Recognition example](../examples/recognition/recognition.prosa)
+to inspect how named tokens and skipped whitespace compete.
+
+```sh
+mkdir -p build/recognition
+go run ./cmd/prosa generate-go \
+  -in examples/recognition/recognition.prosa \
+  -out build/recognition/parser.go -package recognition
+```
+
+With `recognition.Tokens("input", "猫 東京  230")`, inspect the original text
+and half-open byte spans of the significant tokens. With `Parse`, the
+`word` and `serial` fields contain `東京` and `230`. See the
+[recognition traces](specs/grammar.md#worked-recognition-traces) for the
+token stream and nearby inputs that are rejected.
+
+## Check prefix-sharing alternatives
+
+Run both standalone policies and the two-token host binding on the
+[choice examples](../examples/choices/choices.prosa).
+
+```sh
+go test ./examples/choices -run TestChoiceTraces -count=1
+```
+
+Default `first` commits to the assignment arm as soon as it consumes
+`color`, so `Statement` rejects `color()`. Generate with
+`-choice-policy longest` to select the locally successful call arm. Try the
+same policy on the example's `Suffix` rule. It takes the longer arm and
+then fails before the closing parenthesis, where `first` succeeds through
+the shorter arm.
+
+In a host binding, set `"choicePolicy": "first", "lookahead": 2` on the
+rule to let it fall through after accepting one token and failing. The
+[example binding](../examples/choices/choices.bindings.json) sets this
+explicitly for `Statement` and through `defaultRules` for `Suffix`.
+Inspect the retained field slices to see what survived the choice. The
+example checks missing optional captures and verifies the order of collected
+items. The host binding marks both fields in the equal-length `Tie` choice
+optional. Parsing `color` always fills `first`. See the
+[token traces](specs/grammar.md#node-choice-and-commitment) and
+[option precedence](specs/go-generation.md#choice-configuration).
 
 ## Compose a host rule
 
@@ -99,6 +149,10 @@ Use `\xHH` / `\uHHHH` scalar escapes to express control-character ranges
 visibly, and `\p{Name}` (such as `\p{L}`, `\p{Nd}`, `\p{Nl}`, `\p{Mn}`,
 `\p{Mc}`, `\p{Pc}`, `\p{Other_ID_Start}`, `\p{Other_ID_Continue}`) for standard
 Unicode general categories and properties.
+
+Call the constructors and register their rules with the host's ByteScan
+scanner. Registration order settles equal-length matches. The host manages
+input validation, public token kinds and trivia filtering.
 
 Bind inherited host rules explicitly. For `root Name = InheritedName | QuotedName`,
 the external `InheritedName` can have kind `node` and rule expression `inherited`.

@@ -6,10 +6,11 @@ The `fragments` package reads and resolves the Prosa grammar in
 
 ## Reader
 
-`Read(source, input)` reads one UTF-8 snapshot without filesystem discovery.
-`tokenize` uses handwritten ByteScan rules for identifiers, integers, revision
-numbers, strings, Unicode class atoms (`\p{Name}`), comments, ASCII layout,
-punctuation and arrows. Keywords are whole identifiers. The fold prefix is
+`Read(source, input)` reads one UTF-8 grammar-source snapshot without
+filesystem discovery. Before scanning, `tokenize` rejects malformed UTF-8
+with a diagnostic at the first invalid byte. It then uses handwritten
+ByteScan rules for identifiers, integers, revision numbers, strings, Unicode
+class atoms (`\p{Name}`), comments, ASCII layout, punctuation and arrows. Keywords are whole identifiers. The fold prefix is
 recognized only when `i` touches a quote or opening bracket, and the ASCII fold
 prefix is recognized only when `ascii:` touches a quote or opening bracket. Strings accept
 exactly the escapes listed in the grammar. Physical newlines delimit
@@ -109,8 +110,15 @@ original defining file, before rewriting qualified references.
 
 `Program.Tokens` lists active `token` identities in precedence order.
 `Declaration.TokenOrder` gives the corresponding zero-based position, or -1
-for other declarations (including `skip`) and inactive tokens. The emitter consumes these typed
-expressions, identities and activation results; it need not parse `Body`.
+for other declarations (including `skip`) and inactive tokens. A backend
+reproducing the standalone lexer uses the emitted `token` and `skip`
+declarations in written file and declaration order to place them in the same
+precedence list. The Go backend derives that list in `gogen.Generate`; its
+emission closure can differ from frontend activation for an explicit selection.
+See [standalone tokenization](grammar.md#resolution-and-matching) and
+[Go emission rules](go-generation.md#inputs-ownership-and-selection).
+The emitter consumes the typed expressions, canonical identities and
+activation results directly. It can use them without parsing `Body`.
 
 `CompileFragment(path, selected, external)` selects a named declaration in a
 rootless, metadata-free fragment. It validates the same complete import graph,

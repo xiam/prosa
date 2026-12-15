@@ -1,0 +1,28 @@
+{
+  "prefix": "Host",
+  "operands": {
+    "Name": {"kind": "token", "rule": "p.Tok(p.Kind(\"Name\"))"}
+  },
+  "defaultRules": {"choicePolicy": "first", "lookahead": 2},
+  "rules": {
+    "Statement": {
+      "slot": "\"Statement\"",
+      "kind": "\"Statement\"",
+      "choicePolicy": "first",
+      "lookahead": 2,
+      "fields": {
+        "assigned": {"operand": "Name", "shape": "optional"},
+        "value": {"operand": "Name", "shape": "optional"},
+        "callee": {"operand": "Name", "shape": "optional"}
+      }
+    },
+    "Tie": {
+      "slot": "\"Tie\"",
+      "kind": "\"Tie\"",
+      "fields": {
+        "first": {"operand": "Name", "shape": "optional"},
+        "second": {"operand": "Name", "shape": "optional"}
+      }
+    }
+  }
+}

@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-var forbiddenNeutralitySubstrings = []string{"kwlist", "pg18", "postgres", "mysql", "python", "cpython", "pygram"}
+var forbiddenNeutralitySubstrings = []string{"kwlist", "pg18", "postgres", "mysql", "python", "cpython", "pygram", "sqlite"}
 
 func embeddedFieldIdent(expr ast.Expr) string {
 	switch e := expr.(type) {
@@ -114,18 +114,19 @@ func findToolchainRepoRoot(t *testing.T) string {
 }
 
 // TestCoreYaccimportNeutrality verifies whole-toolchain grammar neutrality:
-//   - yaccimport/dialect/ and pegimport/dialect/ directories do not exist;
+//   - yaccimport/dialect/, pegimport/dialect/, and lemonimport/dialect/ directories do not exist;
 //   - across every Go file recursively under cmd/, fragments/, gogen/,
-//     yaccimport/, and pegimport/: zero imports containing "/dialect" and zero
-//     exported identifiers (including embedded exported struct fields)
+//     yaccimport/, pegimport/, and lemonimport/: zero imports containing "/dialect"
+//     and zero exported identifiers (including embedded exported struct fields)
 //     containing dialect-specific names (kwlist, pg18, postgres, mysql,
-//     python, cpython, pygram).
+//     python, cpython, pygram, sqlite).
 func TestCoreYaccimportNeutrality(t *testing.T) {
 	root := findToolchainRepoRoot(t)
 
 	for _, rel := range []string{
 		filepath.Join("yaccimport", "dialect"),
 		filepath.Join("pegimport", "dialect"),
+		filepath.Join("lemonimport", "dialect"),
 	} {
 		dialectDir := filepath.Join(root, rel)
 		if _, err := os.Stat(dialectDir); !os.IsNotExist(err) {
@@ -134,7 +135,7 @@ func TestCoreYaccimportNeutrality(t *testing.T) {
 	}
 
 	checked := 0
-	for _, tree := range []string{"cmd", "fragments", "gogen", "yaccimport", "pegimport"} {
+	for _, tree := range []string{"cmd", "fragments", "gogen", "yaccimport", "pegimport", "lemonimport"} {
 		base := filepath.Join(root, tree)
 		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -260,6 +261,20 @@ type CPythonLexer struct{}
 const PyGramVersion = 3
 `,
 			wantSub: `exported identifier "PyGramVersion"`,
+		},
+		{
+			name: "lemonimport-dialect-import",
+			src: `package nested
+import _ "github.com/xiam/prosa/lemonimport/dialect/sample"
+`,
+			wantSub: "must not import dialect package",
+		},
+		{
+			name: "exported-sqlite-func",
+			src: `package nested
+func ParseSQLiteGrammar() {}
+`,
+			wantSub: `exported identifier "ParseSQLiteGrammar"`,
 		},
 	}
 

@@ -1,8 +1,11 @@
 # Specifications
 
 - [Prosa grammar](grammar.md) defines declarations, expression syntax, and tree
-  construction for the Prosa DSL. Its [design rationale](grammar.md#design-rationale)
-  explains named and inline tokens, token priority, grouping, class references,
+  construction for the Prosa DSL. Its recognition contract records the
+  pinned Go backend's token commitment, lookahead, repetition and failure
+  categories, with [worked UTF-8 traces](grammar.md#worked-recognition-traces).
+  Its [design rationale](grammar.md#design-rationale) explains named and
+  inline tokens, token priority, grouping, class references,
   counts, and root node declarations, with recommendations for grammar authors.
 
 - [Prosa frontend](frontend.md): handwritten ByteScan/LeafKit reader, canonical
@@ -18,25 +21,28 @@ future backend work over the `fragments` IR.
 
 ## Language & Grammar Neutrality
 
-Prosa is a **language- and grammar-neutral** DSL, parser-generator toolchain,
-and Bison/Yacc & PEG importer:
+Prosa is a **language- and grammar-neutral** DSL and parser-generator toolchain
+with Bison/Yacc, Lemon, and PEG importers.
 
 - The entire Prosa toolchain — grammar (`docs/specs/grammar.md`), CLI
   commands (`cmd/`), frontend (`fragments/`), code generators (`gogen/`),
-  Bison/Yacc importer (`yaccimport/`), and PEG importer (`pegimport/`) — MUST
-  NOT contain grammar- or dialect-specific keyword tables, scanner-lookahead
-  rules, dialect CLI flags, dialect subpackages, or hardcoded production/token
-  heuristics for any target language.
-- All lowering passes in `yaccimport/` and `pegimport/` operate strictly on
-  structural grammar properties (precedence declarations, associativity, SCCs,
+  Bison/Yacc importer (`yaccimport/`), Lemon importer (`lemonimport/`), and
+  PEG importer (`pegimport/`) — MUST NOT contain grammar- or dialect-specific
+  keyword tables, scanner-lookahead rules, dialect CLI flags, dialect
+  subpackages, or hardcoded production/token heuristics for any target language.
+- Lowering passes in `yaccimport/`, `lemonimport/`, and `pegimport/` operate
+  strictly on structural grammar properties and grammar-neutral JSON inputs.
+  These properties include precedence declarations, associativity, SCCs,
   reachability, single-token lookaheads, gather desugaring, direct
-  left-recursion elimination, and LR(1)/`FOLLOW` guards) plus grammar-neutral
-  JSON inputs such as `CategoryAugmentation` (`-augment`) and `SelectManifest`
-  (`-select-manifest`).
+  left-recursion elimination, LR(1)/`FOLLOW` guards, and LALR(1) action tables.
+  The JSON inputs include
+  `CategoryAugmentation` (`-augment`) and `SelectManifest`
+  (`-select-manifest`). See the [Lemon import guide](../lemon-import.md) for
+  the supported Lemon syntax and lowering boundaries.
 - Dialect-specific keyword-table parsers, scanner-lookahead filters,
   indentation lexers, and upstream grammar oracle test suites belong
   exclusively in downstream consumer repositories.
-- Whole-toolchain neutrality across `cmd/`, `fragments/`, `gogen/`,
-  `yaccimport/`, and `pegimport/` (including forbidding `yaccimport/dialect/`
-  and `pegimport/dialect/`) is enforced in default CI by the recursive AST
-  guard `TestCoreYaccimportNeutrality` (`yaccimport/neutrality_test.go`).
+- The recursive AST guard `TestCoreYaccimportNeutrality`
+  (`yaccimport/neutrality_test.go`) checks `cmd/`, `fragments/`, `gogen/`,
+  `yaccimport/`, `lemonimport/`, and `pegimport/` in default CI. It also
+  rejects `dialect/` subdirectories in the three importer packages.

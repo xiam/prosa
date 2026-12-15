@@ -32,8 +32,8 @@ root File = {
 }
 ```
 
-For `x=12,y=x`, the lexer emits `Identifier Equal Number "," Identifier
-Equal Identifier`. The parser returns a `File` with two `Assignment` children
+For `x=12,y=x`, the lexer emits `Identifier Equal Number $literal0
+Identifier Equal Identifier`. Here `$literal0` carries the comma text. The parser returns a `File` with two `Assignment` children
 in its `items` field. Their names are identifier leaves `x` and `y`.
 The first value is a number leaf `12`, and the second is an identifier leaf
 `x`. The comma and equals signs have no field. The definition rejects
@@ -227,23 +227,68 @@ using ASCII-only case folding (`'a'-'z'` ↔ `'A'-'Z'`, with all other ASCII and
 non-ASCII scalars matched literally). An inline class consumes
 one symbol. Postfix counts bind first, then sequence, then choice. Parentheses
 override precedence. `P{0}` matches the empty sequence. Each match starts at
-a fixed input position. Preserve every possible end needed by later terms.
-For example, `D+ "0"` can match `120` by ending the repetition after `12`.
-Spaces between terms in the definition consume no target input.
+a fixed input position. In the pinned Go backend a lexical expression
+contributes every reachable end position at which it can finish. A sequence
+feeds each end of a term into the next term. Choice combines the ends of its alternatives. Optional also admits
+the starting position. Repetition feeds each iteration's ends into the next
+one, subject to the count. An empty iteration contributes no new end, so it
+cannot make an unbounded repetition loop. For example, `D+ "0"`
+matches `120` by ending the repetition after `12`. The longer `D+` match
+on `120` cannot complete the sequence. Spaces between terms in the definition consume no
+target input. See ByteScan v0.7.0's `core.Sequence`, `core.Choice` and
+repetition combinators, and Prosa's `TestLexicalPrecedenceAndEnds`.
 
-Before scanning target input, collect the decoded string literals from active
-node expressions. Compile one exact token matcher per distinct literal
-alongside the named token matchers. Reject an empty node literal.
+**Standalone tokenization.** Before lowering parser expressions, walk the
+source expressions of selected declarations and their dependencies. Register
+one exact matcher per distinct decoded parser literal, including literals in
+predicates, `expr` operators and operands of `{0}`. Reject empty node literals
+and token or skip declarations that can match empty input.
 
-At each input position choose the longest nonempty token match. On a tie,
-a named matcher (`token` or `skip`) wins over an inline literal. Among named matchers, the
-earliest declaration wins. If only the inline matcher wins, the token's
-kind is identified by its decoded literal text. Report a
-lexical error when no token matches. Reject a token or skip definition that can match
-empty input. Non-skipped tokens are emitted to the parser in order; matched `skip`
-trivia is omitted from the significant token stream while preserving byte offsets.
-A target language may either declare `skip` trivia or declare whitespace as an
-explicit `token` and consume it in node rules.
+Standalone Go `Tokens` and `Parse` require at least one registered matcher.
+For example, this grammar passes `prosa check` and `prosa generate-go` but
+provides no named matcher or parser literal.
+
+```prosa
+language Probe
+root Entry = Entry{0}
+```
+
+Even on empty input, scanning fails before the root can match the empty
+sequence. See [failure categories](#failure-categories).
+
+At each input position commit the longest nonempty completed match. On an
+equal end position, a named matcher (`token` or `skip`) wins over an inline
+literal. Among named matchers, the earliest declaration in the active
+[file and declaration order](#files-and-namespaces) wins. A named winner
+emits its flattened public token kind unless it is a `skip`. An inline
+winner in generated Go has the exact matched text and a generated
+`$literalN` kind, where `N` is the zero-based encounter index of that
+distinct literal during this walk. Match inline operands by text. The
+generated kind can change when the emitted literal order changes.
+
+A winning `skip` advances the input like any other match and emits no
+significant token. A shorter skip cannot hide a longer token. A skip and a
+token with the same end use the written order without any skip preference.
+A grammar can also declare whitespace as an ordinary `token` and consume
+it in parser rules. The scanner does not consult the parser before committing
+a token. See [Go generation](go-generation.md#standalone-parsers-and-matchers)
+and `TestSkipTriviaTieBreakingAndErrors`.
+
+Generated `Tokens` and `Parse` require valid UTF-8 target input. Matching
+uses Unicode scalar values with the class and folding rules above. It
+applies no Unicode normalization. The span of an emitted token is
+`[start, end)` in bytes of the original input, with the supplied source ID.
+The slice at that span equals the token's original text, even across skipped
+multibyte input. Reduction spans follow LeafKit and may start in leading
+trivia. The defining-file spans in the [frontend](frontend.md#reader)
+refer to the grammar source instead.
+
+A [lexical-only Go package](go-generation.md#inputs-ownership-and-selection)
+exports matcher constructors. The host chooses which matchers to register,
+in which order, and how to handle trivia and input validation. The
+constructors keep their ByteScan lexical expression semantics. A
+[host-bound parser package](go-generation.md#typed-host-bindings)
+likewise leaves the scanner and input handling to its host.
 
 **Nodes and expressions.** A bare name in a node expression refers to a token kind, another node, an `expr` declaration, or the root. In an `expr` declaration, `atom`, `prefix`, `infix`, `postfix`, `left`, `right`, `nonassoc`, and `tail` are contextual clause words rather than globally reserved keywords; only `expr` is reserved. Operator matchers (`op_match`) accept a non-empty quoted literal or a `token` reference. Higher integer precedence binds tighter. Grouping,
 counts, sequence and choice have the same precedence as in lexical expressions.
@@ -253,19 +298,156 @@ their operand must be a `token` reference, a non-empty quoted literal, or a
 parenthesized alternation of tokens and non-empty quoted literals, and lookahead
 terms cannot take quantifiers or captures. A quoted operand matches one
 token whose entire text equals the decoded literal. The leaf keeps the kind
-selected by the lexer, including when captured with an arrow. For example,
-given `token Identifier = Word`, the node operand `"if"` can match an
-identifier leaf with text `if`. It cannot match the prefix of `iffy`.
+selected by the lexer, including when captured with an arrow. For example, given
+`token Identifier = Word`, the node operand `"if"` matches an identifier
+leaf whose entire text is `if`. On the single token `iffy`, it fails. A
+token-name operand tests the kind. At end of input `&` fails and `!` succeeds
+for these token and literal operands. Both leave the input position and the
+tree unchanged.
+
+Parser sequences run on significant tokens in order, continuing each term
+from the position reached by the preceding term. In the default Go lowering,
+`?` takes one successful operand or none if the attempt fails without
+consuming. `*` keeps successful consuming iterations until one fails without
+consuming. `+` requires an initial success and then behaves like `*`. A
+failed attempt that leaves the input position advanced propagates failure.
+A later term's failure does not give back a successful optional match or
+repetition iteration. For example, `Word* Word` rejects a stream consisting only of
+`Word` tokens. `{n}` is a sequence of exactly `n` copies; `{0}` consumes
+nothing in the parser. Its operand can still affect tokenization. For example,
+with no competing named matchers, `root Entry = "ab"{0} "a" "b"` scans `ab` as a single
+`$literal0` token with text `ab`. The parser expects `a` first and rejects
+that token. Removing `"ab"{0}` leaves two tokens, `a` and `b`, and the same
+input parses successfully. See `gogen.Generate`, `gogen.generator.node` and
+LeafKit v0.1.1's `Session.wrapper`
+and `Session.repeat` for the lowering and execution.
+
+Standalone parsing requires the root to succeed and exhaust the significant
+token stream. Trailing input can be covered by skips. Extra significant
+tokens cause a syntax failure even if the root matches a prefix.
+
+### Node choice and commitment
+
+Each choice tries its alternatives from the same significant-token position.
+The effect of `|` in a node, root or expression body depends on the effective
+[Go choice configuration](go-generation.md#choice-configuration) of the rule
+that declares it. A referenced rule uses its own configuration. The table
+describes choices without host-supplied recovery or multiple readings from
+the same operand.
+
+| Policy | Local decision | What reaches the enclosing sequence |
+| --- | --- | --- |
+| `first` (default) | Try arms in written order. Commit as soon as an arm succeeds, including empty success, or its accepted prefix reaches the token budget. An arm that fails below the budget gives the next arm a fresh attempt at the choice entry. | The first committed success, or failure if a committed arm fails. |
+| `longest` | Compare successful local exits by farthest input byte. Equal endpoints favor the earlier written arm, then the earliest derivation within that arm. Failed trials cannot win. | Only the winning exit, or failure at the choice if no arm succeeds. |
+
+The default budget is one accepted token. An explicit `first` budget counts
+tokens the arm actually accepts. Testing a predicate, offering a mismatching
+token, reading EOF and skipping trivia spend none of it. Nested choices count
+toward the enclosing budget only through the prefix that survives. A choice
+that rolls back restores the original position and discards that trial's
+captures and child results. Earlier captures in the surrounding sequence
+survive a rollback confined to the nested choice.
+
+A local winner can still fail at the next term or leave extra tokens at the
+end of the parse. Failure of that continuation never reopens the completed
+choice. An enclosing choice may still try an arm from its own entry if its
+policy allows it. A Prosa choice emits one reading in standalone parsing.
+LeafKit's separate `All` policy can carry multiple local exits forward and
+retain readings that satisfy the enclosing syntax and EOF. `all` is rejected as a
+Prosa generation option. If a host supplies a LeafKit operand with recovery,
+LeafKit's recovery rules apply. In particular, `longest` prefers a clean exit
+to a repaired exit before comparing byte endpoints (LeafKit v0.1.1
+`chart.longest`).
+
+These rules follow the pinned LeafKit choice contract
+(`TestNestedFirstCommitment`, `TestLongestKeepsOneReadingAndBreaksTiesByArm`).
+`TestChoiceTraces` runs the following cases against generated Prosa parsers.
+The [example grammar](../../examples/choices/choices.prosa) includes both choices.
+
+```prosa
+node Statement = Name->assigned "=" Name->value | Name->callee "(" ")"
+node Suffix = (Name->short | Name->long "(") "(" ")"
+```
+
+For `color()`, the scanner offers `Name("color")[0,5)`, `"("[5,6)`,
+`")"[6,7)`, then EOF at byte 7.
+
+| Effective policy | `Statement` on `color()` | `Suffix` on `color()` |
+| --- | --- | --- |
+| Default `first` | The first arm commits at byte 5. It expects `=` at the opening parenthesis and fails. | The short arm succeeds at byte 5. The suffix takes both parentheses and completes at EOF. The `short` field is `color`. |
+| `first`, budget 2 | The first arm fails after one token, so its `assigned` capture is discarded. The call arm consumes both parentheses and completes at EOF. Only `callee` is present. | The short arm succeeds with one token and commits immediately. The suffix completes at EOF with `short`. |
+| `longest` | The call arm is the only successful local exit. It completes at EOF with `callee`. | The long arm wins at byte 6. The suffix expects `(` at the closing parenthesis and fails. |
+
+A LeafKit grammar using `All` for `Suffix` would also pass the short exit
+at byte 5 to the suffix, which is the only complete reading here.
+`Statement` also accepts `color=green` under either choice policy. The
+call arm in `Statement` can succeed locally on `color() color`, but the
+extra name prevents complete success.
+
+### Captures and field presence
 
 The arrow gives the token or child node immediately to its left a field name.
 An uncaptured term still participates in recognition. A captured choice such
 as `(Number | Identifier)->value` preserves the selected kind. Use
 `(A->items)*` to capture each repetition. Reject a capture whose operand can
 yield zero or multiple direct children. The core permits one suffix per term.
-When the same field receives values more than once, append them in source
-order. Across possible matches, a field with exactly one value is required,
-a field with at most one is optional, and a field that can receive multiple
-values is a list.
+
+Field shape is determined from structural paths through the declaration,
+including written alternatives that can be shadowed by the effective choice
+policy. A field with exactly one value on each path is required. A field
+that can be absent and holds at most one value is optional. A field that can
+receive multiple values is a list. For `Tie = Name->first | Name->second`,
+both fields have optional shape. The first arm wins whenever both match.
+At runtime, a successful rule contributes only the captures from its retained
+reading. Repeated occurrences of a field append in source order.
+An absent optional field or empty list contributes zero values. For
+`Fields` in the example grammar, `longest` on `red,blue green=lime` leaves
+`items` as `red`, `blue`, `green` in that order and leaves `note` absent.
+The failed assignment trial at `red,` contributes no second copy of `red`.
+Empty input leaves both fields empty. See
+[Go field representation](go-generation.md#standalone-parsers-and-matchers).
+
+### Worked recognition traces
+
+The runnable [Recognition grammar](../../examples/recognition/recognition.prosa)
+uses a tag, a word, a decimal serial ending in zero, and optional punctuation.
+
+| Input | Selected significant tokens with half-open byte spans | Result |
+| --- | --- | --- |
+| `"  猫 café  120。  "` | `Tag[2,5)`, `Blank[5,6)`, `Word[6,11)`, `Serial[13,16)`, `$literal1[16,19)` | Accepts. Captures `café` and `120`. |
+| `"猫 東京  230"` | `Tag[0,3)`, `Blank[3,4)`, `Word[4,10)`, `Serial[12,15)` | Accepts at EOF without punctuation. Captures `東京` and `230`. |
+
+On `猫`, the named `Tag` wins the tie with `Word` and the inline literal.
+Both `&"猫"` and `"猫"` match that token by text. A single space is
+`Blank` because it precedes the tied `Layout` matcher. Two spaces go to
+`Layout` by length. The final zero of the serial is matched by the last
+term of `[0-9]+ "0"`. On `猫舌 café  120` the longer `Word` wins at
+the start and `&"猫"` fails. On `猫 café  終` the negative predicate
+fails on `Word`. On `猫 café  120  終` the root matches a prefix and
+full-consumption checking rejects the extra token. A combining accent
+(U+0301) after `cafe` has no lexical match in this grammar. The
+precomposed `é` belongs to `\p{L}`.
+
+### Failure categories
+
+| Category | Current Go behavior |
+| --- | --- |
+| Scanner configuration | With no registered matchers, scanning valid UTF-8 (including empty input) fails at runtime. Both `Tokens` and `Parse` return an error matching `bytescan.ErrNoRules` via `errors.Is`. |
+| Target input rejected | `Tokens` rejects malformed UTF-8 or reports the byte offset of a character with no match. If scanning succeeds, `Parse` rejects when the selected root fails or leaves a significant token unread. |
+| Resource exhaustion | Generated `Parse` uses finite LeafKit defaults and propagates `parser.ErrLimit` through `errors.Is`. Scanning completes before those parser limits apply. A limit failure leaves the recognition outcome undetermined. |
+| Unsupported grammar or generation limit | A valid frontend expression can exceed a backend's supported constructs or bounds. Go rejects lexical recursion, potentially non-consuming node repetition, exact counts above 1,000 and oversized ByteScan matcher compositions before rendering. Malformed grammar source is diagnosed separately by the frontend. |
+
+### Future backend compatibility
+
+The behavior above describes the current Go output with ByteScan v0.7.0 and
+LeafKit v0.1.1. It leaves other backend choices open. For example,
+shorter or contextual token selection, regex-style backtracking at the parser
+level and normalization can change acceptance or the source slices consumers
+observe. A future backend proposing one of those choices needs to declare
+the difference and check inputs with overlapping tokens, partial failures and
+multibyte spans before claiming compatibility. Class and simple-fold
+membership depend on the active Go Unicode tables. Treat generated inline
+kind numbers and human-readable diagnostics as backend details.
 
 ## Design rationale
 

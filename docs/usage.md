@@ -39,6 +39,10 @@ go run ./cmd/prosa check -lexical-only -in examples/fragments/count.prosa -selec
 defining-file grammar diagnostic (or bindings/usage error) to stderr and exits
 1 without creating or modifying any files.
 
+Validate with the same choice flag and bindings you use for generation.
+To see how a policy affects accepted input and captured fields, run the
+[choice examples](generate-go.md#check-prefix-sharing-alternatives).
+
 ## Link grammar fragments
 
 Use a regular file for each grammar source. Put reusable declarations in
@@ -60,9 +64,13 @@ root Count = num.Integer->value
 Run `go run ./cmd/prosa link counts.prosa`. Standard output contains a single
 Prosa grammar with the resolved declarations. A backend can use `fragments.Link`
 or `fragments.Compile` to consume typed source-resolved expressions, canonical
-identities, and spans directly. Backends check `ValidationDeclarations` and emit
-active `Declarations`; `Tokens` supplies lexer precedence without reparsing
-source. Each backend checks its own supported expressions.
+identities, and spans directly. `ValidationDeclarations` gives the validation
+closure. The Go backend derives its emission closure from the selected rule
+and options. `Tokens` gives the order of active named tokens.
+A standalone lexer also needs the active skips in their written order.
+Each backend checks its own supported expressions. See the
+[frontend handoff](specs/frontend.md#generator-handoff) for ordering and
+emission details.
 
 To compile a rootless fragment from Go, select its public declaration
 explicitly:

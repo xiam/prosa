@@ -85,6 +85,7 @@ func RunGeneratedGoTest(t *testing.T, pkg, prosaSrc, root string, bindingsJSON [
 
 	cmd := exec.Command("go", "test", "-v", "-count=1", ".")
 	cmd.Dir = runDir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("generated Go test failed: %v\n--- output ---\n%s", err, out)
