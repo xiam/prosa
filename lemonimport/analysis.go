@@ -24,6 +24,7 @@ var prosaReserved = map[string]bool{
 	"token":    true,
 	"skip":     true,
 	"node":     true,
+	"anyof":    true,
 	"expr":     true,
 	"root":     true,
 }
@@ -893,7 +894,7 @@ func detectGreedyOverlaps(
 	maxToks map[string]int,
 	nameMap map[string]string,
 	exprSpecs map[string]ExprSpec,
-) []GreedyOverlapRef {
+) ([]GreedyOverlapRef, error) {
 	firstOfSeq := func(syms []RHSSymbol) map[string]bool {
 		out := map[string]bool{}
 		for _, s := range syms {
@@ -927,7 +928,7 @@ func detectGreedyOverlaps(
 	changed := true
 	for changed {
 		changed = false
-		addFollow := func(syms []RHSSymbol, parent string) {
+		addFollow := func(syms []RHSSymbol, parent string, repeatStarts map[string]bool) {
 			for i, sym := range syms {
 				if symIsPureLookahead(sym) {
 					continue
@@ -954,10 +955,12 @@ func detectGreedyOverlaps(
 					}
 				}
 				if suffixNull {
-					for k := range follow[parent] {
-						if !dst[k] {
-							dst[k] = true
-							changed = true
+					for _, tokens := range []map[string]bool{follow[parent], repeatStarts} {
+						for k := range tokens {
+							if !dst[k] {
+								dst[k] = true
+								changed = true
+							}
 						}
 					}
 				}
@@ -965,31 +968,40 @@ func detectGreedyOverlaps(
 		}
 		for _, p := range reachable {
 			if spec, isExpr := exprSpecs[p.Name]; isExpr {
-				addFollow([]RHSSymbol{{Name: spec.Atom}}, p.Name)
+				addFollow([]RHSSymbol{{Name: spec.Atom}}, p.Name, nil)
 				for _, op := range spec.Ops {
 					for _, alt := range op.TailAlts {
-						addFollow(alt, p.Name)
+						addFollow(alt, p.Name, nil)
 					}
 				}
 				continue
 			}
 			if spec, ok := listRules[p.Name]; ok {
+				var repeatStarts map[string]bool
+				separated := spec.contextualItemEntry || spec.nullablePrefix != nil
+				if separated {
+					// The separator can follow any item. The list itself
+					// ends only at external callers' continuations.
+					repeatStarts = firstOfSeq(spec.tails[0])
+				}
 				for _, ba := range spec.baseAlts {
-					addFollow(ba, p.Name)
+					addFollow(ba, p.Name, repeatStarts)
 				}
 				for _, ta := range spec.tails {
-					for k := range firstOfSeq(ta) {
-						if !follow[p.Name][k] {
-							follow[p.Name][k] = true
-							changed = true
+					if spec.closer == "" && !separated && !spec.terminalFallback && !spec.reducingEntry {
+						for k := range firstOfSeq(ta) {
+							if !follow[p.Name][k] {
+								follow[p.Name][k] = true
+								changed = true
+							}
 						}
 					}
-					addFollow(ta, p.Name)
+					addFollow(ta, p.Name, repeatStarts)
 				}
 				continue
 			}
 			for _, alt := range p.Alternatives {
-				addFollow(alt.Symbols, p.Name)
+				addFollow(alt.Symbols, p.Name, nil)
 			}
 		}
 	}
@@ -1005,6 +1017,15 @@ func detectGreedyOverlaps(
 		return out
 	}
 
+	var reducingLists []string
+	for _, p := range reachable {
+		if listRules[p.Name].reducingEntry {
+			reducingLists = append(reducingLists, p.Name)
+		}
+	}
+	_, reducingListItems := computeClosureOrdered(g, reducingLists)
+	reducingListCallers := findReducingListCallers(reachable, inClosure, reducingLists)
+
 	var overlaps []GreedyOverlapRef
 	for _, p := range reachable {
 		if purelyEmpty[p.Name] {
@@ -1015,10 +1036,47 @@ func detectGreedyOverlaps(
 		}
 		fol := follow[p.Name]
 		if spec, ok := listRules[p.Name]; ok {
+			checkChoices := (reducingListItems[p.Name] || reducingListCallers[p.Name]) &&
+				spec.closer == "" && spec.nullablePrefix == nil
 			tf := map[string]bool{}
 			for _, tail := range spec.tails {
-				for k := range firstOfSeq(tail) {
+				tailFirst := firstOfSeq(tail)
+				if checkChoices {
+					if sequenceIsNullable(g, tail, nullable) {
+						return nil, newSourceError(tail[0].Pos, "list %s entered through a reduction requires a consuming tail", p.Name)
+					}
+					if toks := intersect(tailFirst, tf); len(toks) > 0 {
+						return nil, newSourceError(tail[0].Pos, "list %s has overlapping repeated alternatives on %v after entry reductions", p.Name, toks)
+					}
+				}
+				for k := range tailFirst {
 					tf[k] = true
+				}
+			}
+			if checkChoices {
+				bf := map[string]bool{}
+				for _, base := range spec.baseAlts {
+					baseFirst := firstOfSeq(base)
+					if toks := intersect(baseFirst, bf); len(toks) > 0 {
+						return nil, newSourceError(base[0].Pos, "list %s has overlapping base alternatives on %v after entry reductions", p.Name, toks)
+					}
+					if nullable[p.Name] {
+						if toks := intersect(baseFirst, tf); len(toks) > 0 {
+							return nil, newSourceError(base[0].Pos, "nullable list %s shares base and tail start tokens %v after entry reductions", p.Name, toks)
+						}
+					}
+					for k := range baseFirst {
+						bf[k] = true
+					}
+				}
+			}
+			if spec.reducingEntry {
+				tokens := tf
+				if nullable[p.Name] {
+					tokens = first[p.Name]
+				}
+				if toks := intersect(tokens, fol); len(toks) > 0 {
+					return nil, newSourceError(spec.tails[0][0].Pos, "list %s entered through a reduction shares tokens %v with its caller", p.Name, toks)
 				}
 			}
 			if nullable[p.Name] && len(fol) > 0 {
@@ -1032,6 +1090,49 @@ func detectGreedyOverlaps(
 				}
 			}
 			continue
+		}
+		isItem := reducingListItems[p.Name]
+		if isItem || reducingListCallers[p.Name] {
+			starts := make(map[string]bool)
+			listPathStarts := make(map[string]bool)
+			nullableListPath := false
+			for _, alt := range p.Alternatives {
+				altFirst := firstOfSeq(alt.Symbols)
+				listPath := false
+				for _, sym := range alt.Symbols {
+					if len(sym.Members) == 0 && reducingListCallers[sym.Name] {
+						listPath = true
+						break
+					}
+				}
+				competingStarts := listPathStarts
+				if isItem || listPath {
+					competingStarts = starts
+				}
+				if toks := intersect(altFirst, competingStarts); len(toks) > 0 {
+					pos := Pos{File: g.Filename, Line: alt.Line, Col: alt.Col}
+					if isItem {
+						return nil, newSourceError(pos, "list item rule %s has overlapping alternatives on %v after entry reductions", p.Name, toks)
+					}
+					return nil, newSourceError(pos, "list caller %s has overlapping alternatives on %v after entry reductions", p.Name, toks)
+				}
+				for token := range altFirst {
+					starts[token] = true
+					if listPath {
+						listPathStarts[token] = true
+					}
+				}
+				nullableListPath = nullableListPath || (listPath && sequenceIsNullable(g, alt.Symbols, nullable))
+			}
+			if nullable[p.Name] {
+				if nullableListPath {
+					listPathStarts = starts
+				}
+				if toks := intersect(listPathStarts, fol); len(toks) > 0 {
+					pos := Pos{File: g.Filename, Line: p.Line, Col: p.Col}
+					return nil, newSourceError(pos, "nullable list caller %s shares tokens %v with its continuation", p.Name, toks)
+				}
+			}
 		}
 		if len(fol) > 0 && nullable[p.Name] {
 			if toks := intersect(first[p.Name], fol); len(toks) > 0 {
@@ -1047,5 +1148,38 @@ func detectGreedyOverlaps(
 	})
 	_ = minNonEmpty
 	_ = maxToks
-	return overlaps
+	return overlaps, nil
+}
+
+// findReducingListCallers marks direct and indirect callers of lists admitted
+// by a reduction proof. Use lowered productions so specialized call names
+// are checked at the same places that emitProsa uses them.
+func findReducingListCallers(reachable []*Production, inClosure map[string]bool, lists []string) map[string]bool {
+	callers := make(map[string]bool)
+	if len(lists) == 0 {
+		return callers
+	}
+	parents := make(map[string][]string)
+	for _, p := range reachable {
+		for _, alt := range p.Alternatives {
+			for _, sym := range alt.Symbols {
+				if len(sym.Members) == 0 && inClosure[sym.Name] {
+					parents[sym.Name] = append(parents[sym.Name], p.Name)
+				}
+			}
+		}
+	}
+	queue := append([]string(nil), lists...)
+	for _, name := range queue {
+		callers[name] = true
+	}
+	for index := 0; index < len(queue); index++ {
+		for _, parent := range parents[queue[index]] {
+			if !callers[parent] {
+				callers[parent] = true
+				queue = append(queue, parent)
+			}
+		}
+	}
+	return callers
 }

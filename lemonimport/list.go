@@ -5,9 +5,15 @@ import "strings"
 type listSpec struct {
 	baseAlts [][]RHSSymbol
 	tails    [][]RHSSymbol
+	closer   string // end of an inner list in a delimited tail
+
+	contextualItemEntry bool // one item base and one separated tail with a proved entry guard
+	terminalFallback    bool // terminal tails with proved effective members and caller ownership
+	nullablePrefix      *nullableListPrefix
+	reducingEntry       bool // ordinary list entry proved through original same-lookahead reductions
 }
 
-func classifyPureListStruct(p *Production) (listSpec, bool) {
+func classifyPureListStruct(g *Grammar, p *Production) (listSpec, bool) {
 	var spec listSpec
 	hasRec := false
 	for _, alt := range p.Alternatives {
@@ -17,10 +23,21 @@ func classifyPureListStruct(p *Production) (listSpec, bool) {
 			if len(tail) == 0 {
 				return listSpec{}, false
 			}
-			for _, sym := range tail {
-				if len(sym.Members) == 0 && sym.Name == p.Name {
+			for i, sym := range tail {
+				if !isSingleExprSelf(sym, p.Name) {
+					continue
+				}
+				// The nested call must follow a consuming opener and have its
+				// own closing token. The other tails are checked separately.
+				if i != 1 || len(tail) != 3 || spec.closer != "" {
 					return listSpec{}, false
 				}
+				open, openOK := expandTerminalMembers(g, tail[0])
+				close, closeOK := expandTerminalMembers(g, tail[2])
+				if !openOK || !closeOK || len(open) != 1 || len(close) != 1 || open[0] == close[0] {
+					return listSpec{}, false
+				}
+				spec.closer = close[0]
 			}
 			spec.tails = append(spec.tails, tail)
 			continue
@@ -38,10 +55,19 @@ func classifyPureListStruct(p *Production) (listSpec, bool) {
 	return spec, true
 }
 
-func classifyPureListGuarded(g *Grammar, p *Production, ctx *pureListGuardContext, lrs []*lrModel) (listSpec, bool) {
-	spec, ok := classifyPureListStruct(p)
+func classifyPureListGuarded(g *Grammar, p *Production, ctx *pureListGuardContext, lrs []*lrModel) (listSpec, bool, error) {
+	spec, ok := classifyPureListStruct(g, p)
 	if !ok {
-		return listSpec{}, false
+		return listSpec{}, false, nil
+	}
+	// Bounded terminal lists can use fallback members when their exact
+	// shifts agree across all original states and the caller retains its tokens.
+	if len(lrs) > 0 && terminalFallbackList(g, p, spec, ctx) {
+		if err := checkListFallbackActions(p, spec, lrs); err != nil {
+			return listSpec{}, false, err
+		}
+		spec.terminalFallback = true
+		return spec, true, nil
 	}
 	// Do not desugar as a plain list if any LR automaton has blocked
 	// shifts/reduces inside p (e.g. non-expr S/R, R/R, or fallback overrides).
@@ -59,7 +85,7 @@ func classifyPureListGuarded(g *Grammar, p *Production, ctx *pureListGuardContex
 					vec := lr.la[st][r.id]
 					for t := 0; t <= lr.termEOF; t++ {
 						if vec != nil && vec[t] && !lr.effective[st][t].equal(lrAction{kind: actReduce, ruleID: r.id}) {
-							return listSpec{}, false
+							return listSpec{}, false, nil
 						}
 					}
 				} else {
@@ -80,7 +106,7 @@ func classifyPureListGuarded(g *Grammar, p *Production, ctx *pureListGuardContex
 							}
 							sh := lr.effective[st][t].kind == actShift && lr.effective[st][t].nextState == nextSt
 							if inMem != sh {
-								return listSpec{}, false
+								return listSpec{}, false, nil
 							}
 						}
 					}
@@ -89,9 +115,23 @@ func classifyPureListGuarded(g *Grammar, p *Production, ctx *pureListGuardContex
 		}
 	}
 	if !pureListTailSoundForRule(g, p, spec, ctx) {
-		return listSpec{}, false
+		return listSpec{}, false, nil
 	}
-	return spec, true
+	return spec, true, nil
+}
+
+func nestedListCall(p *Production) (Pos, bool) {
+	for _, alt := range p.Alternatives {
+		if len(alt.Symbols) == 0 || !isSingleExprSelf(alt.Symbols[0], p.Name) {
+			continue
+		}
+		for _, sym := range alt.Symbols[1:] {
+			if isSingleExprSelf(sym, p.Name) {
+				return sym.Pos, true
+			}
+		}
+	}
+	return Pos{}, false
 }
 
 func hasDirectLeftRec(p *Production) bool {

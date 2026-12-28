@@ -59,7 +59,10 @@ var prosaSkipTokens=map[scan.TokenType]bool{
 
 // Lexer returns a ByteScan lexer with named-token precedence and maximal munch.
 func Lexer(input io.RuneReader) *scan.Scanner {
- lexer:=scan.New(input)
+ return prosaRegisterLexerRules(scan.New(input))
+}
+
+func prosaRegisterLexerRules(lexer *scan.Scanner) *scan.Scanner {
  {{range .Tokens}}lexer.MustAddRule({{printf "%q" .Internal}}, {{.Rule}})
  {{end}}
  return lexer
@@ -78,7 +81,8 @@ func Parse(source, input string) (*Node,error) {
  tokens,err:=Tokens(source,input);if err!=nil{return nil,err}
  engine,err:=p.Configure(Grammar(),Builders(),p.Limits{});if err!=nil{return nil,err}
  root,_,err:=engine.Start(&tokenSource{tree.SourceID(source),tokens,len(input)},"").Run()
- if err!=nil{return nil,err};if root==nil||len(root.Children)!=1{return nil,fmt.Errorf("expected one root")};return root.Children[0],nil
-}
+{{if .HasAnyof}} if err!=nil{return nil,err};return prosaUnwrapRoot(root)
+{{else}} if err!=nil{return nil,err};if root==nil||len(root.Children)!=1{return nil,fmt.Errorf("expected one root")};return root.Children[0],nil
+{{end}}}
 {{end}}
 {{end}}

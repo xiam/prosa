@@ -19,8 +19,8 @@ type Bindings struct {
 	Rules           map[string]RuleBinding `json:"rules,omitempty"`
 }
 
-// DefaultRules configures opt-in automatic host bindings for node, root, and
-// expr declarations omitted from Bindings.Rules.
+// DefaultRules configures opt-in automatic host bindings for node, anyof,
+// root, and expr declarations omitted from Bindings.Rules.
 type DefaultRules struct {
 	SlotPrefix         string `json:"slotPrefix,omitempty"`
 	KindPrefix         string `json:"kindPrefix,omitempty"`

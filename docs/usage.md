@@ -35,13 +35,28 @@ go run ./cmd/prosa check -in examples/calls/call.prosa \
 go run ./cmd/prosa check -lexical-only -in examples/fragments/count.prosa -select Number
 ```
 
-`check` exits 0 silently when validation succeeds. On failure it writes the
-defining-file grammar diagnostic (or bindings/usage error) to stderr and exits
-1 without creating or modifying any files.
+`check` exits 0 when validation succeeds. It writes shadowing warnings to
+stderr. Validation errors also go to stderr and exit 1. The command writes
+no output files.
 
-Validate with the same choice flag and bindings you use for generation.
-To see how a policy affects accepted input and captured fields, run the
-[choice examples](generate-go.md#check-prefix-sharing-alternatives).
+For example, check the assignment and call alternatives in the recognition
+fixtures:
+
+```sh
+go run ./cmd/prosa check -in gogen/testdata/recognition/choices.prosa -select Statement
+```
+
+The warning identifies both alternatives, the one-token lookahead budget,
+and a witness such as `a()`. The assignment arm commits after reading `a`
+and fails at `(`. Factoring the common `Name` prefix lets the choice start
+at the distinguishing token. For an uncaptured version, write
+`Name ("=" Name | "(" ")")`. Review the captures when factoring a choice
+that assigns different field names to the shared operand.
+
+Use the same choice flag and bindings you use for generation. See the
+[shadowing analysis contract](specs/shadowing.md) for supported cases and the
+[choice examples](generate-go.md#check-prefix-sharing-alternatives) for how
+choice policy affects accepted input and captured fields.
 
 ## Link grammar fragments
 

@@ -1,0 +1,233 @@
+package records
+
+import (
+	"errors"
+	"reflect"
+	"slices"
+	"testing"
+
+	"fixture/alternative"
+	"fixture/empty"
+	"fixture/entry"
+	scan "github.com/xiam/bytescan"
+	p "github.com/xiam/leafkit/parser"
+	"github.com/xiam/leafkit/tree"
+)
+
+func span(start, end int) tree.Span {
+	return tree.Span{Source: "input", Start: start, End: end}
+}
+
+func TestRecovery(t *testing.T) {
+	options := ParseOptions{Recovery: &RecoverySite{
+		Production: "Record", Field: "value", SyncToken: "Separator",
+	}}
+	for _, tc := range []struct {
+		name, input string
+		offending   tree.Span
+		skipped     tree.Span
+		later       bool
+	}{
+		{"EOF", "色=", span(4, 4), span(4, 4), false},
+		{"separator", "色=;x=y", span(4, 5), span(4, 4), true},
+		{"token", "色=??;x=y", span(4, 5), span(4, 6), true},
+		{"trivia", "色= ? ? ;x=y", span(5, 6), span(5, 8), true},
+		{"trailing trivia at EOF", "色=  ", span(6, 6), span(6, 6), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if root, err := Parse("input", tc.input); err == nil || root != nil {
+				t.Fatalf("strict Parse(%q) = %v, %v", tc.input, root, err)
+			}
+			got, err := ParseWithDiagnostics("input", tc.input, options)
+			if err != nil || got.Root == nil || len(got.Diagnostics) != 1 {
+				t.Fatalf("ParseWithDiagnostics(%q) = %+v, %v", tc.input, got, err)
+			}
+			d := got.Diagnostics[0]
+			if d.Kind != DiagnosticMissingValue || !d.Recovered ||
+				d.Span != tc.offending || d.RepairSpan != tc.skipped ||
+				!slices.Equal(d.Expected, []p.Pattern{p.Kind("Word")}) {
+				t.Fatalf("diagnostic = %+v", d)
+			}
+			records := got.Root.Fields["records"]
+			wantRecords := 1
+			if tc.later {
+				wantRecords = 2
+			}
+			if len(records) != wantRecords || len(got.Root.Children) != wantRecords {
+				t.Fatalf("root: %+v", got.Root)
+			}
+			first := records[0].Node
+			if first == nil || len(first.Children) != 0 || first.Fields["value"] != nil {
+				t.Fatalf("failed value or error leaf was retained: %+v", first)
+			}
+			checkToken(t, first, "key", "色", span(0, 3))
+			if len(first.Tokens) != 2 || first.Tokens[1].Kind != "Equals" {
+				t.Fatalf("skipped tokens leaked into record: %v", first.Tokens)
+			}
+			if tc.later {
+				second := records[1].Node
+				start := len(tc.input) - 3
+				checkToken(t, second, "key", "x", span(start, start+1))
+				checkToken(t, second, "value", "y", span(start+2, start+3))
+			}
+		})
+	}
+	// A second repair must occur at a new capture site position.
+	input := "色=;x=;y=z"
+	got, err := ParseWithDiagnostics("input", input, options)
+	if err != nil || got.Root == nil || len(got.Diagnostics) != 2 ||
+		got.Diagnostics[0].Span != span(4, 5) || got.Diagnostics[1].Span != span(7, 8) ||
+		len(got.Root.Fields["records"]) != 3 {
+		t.Fatalf("multiple repairs = %+v, %v", got, err)
+	}
+}
+
+func TestRecoveryKeepsFollowingField(t *testing.T) {
+	got, err := ParseWithDiagnostics("input", "%色=;x", ParseOptions{
+		Recovery: &RecoverySite{Production: "Detail", Field: "value", SyncToken: "Separator"},
+	})
+	if err != nil || got.Root == nil || len(got.Diagnostics) != 1 {
+		t.Fatalf("same-production sibling = %+v, %v", got, err)
+	}
+	detail := got.Root.Fields["detail"][0].Node
+	checkToken(t, detail, "key", "色", span(1, 4))
+	checkToken(t, detail, "tail", "x", span(6, 7))
+	if detail.Fields["value"] != nil || len(detail.Children) != 0 {
+		t.Fatalf("failed field or error leaf was retained: %+v", detail)
+	}
+}
+
+func checkToken(t *testing.T, node *Node, field, want string, wantSpan tree.Span) {
+	t.Helper()
+	values := node.Fields[field]
+	if len(values) != 1 || values[0].Token == nil ||
+		values[0].Token.Text != want || values[0].Token.Span != wantSpan {
+		t.Fatalf("%s should hold %q at %v: %+v", field, want, wantSpan, values)
+	}
+}
+
+func TestResultKinds(t *testing.T) {
+	options := ParseOptions{Recovery: &RecoverySite{
+		Production: "Record", Field: "value", SyncToken: "Separator",
+	}}
+	for _, input := range []string{"色=!", "色=\xff", "色=�\xff"} {
+		want := span(4, 5)
+		if input == "色=�\xff" {
+			want = span(7, 8)
+		}
+		got, err := ParseWithDiagnostics("input", input, options)
+		if err != nil || got.Root != nil || len(got.Diagnostics) != 1 {
+			t.Fatalf("lexical result %q = %+v, %v", input, got, err)
+		}
+		d := got.Diagnostics[0]
+		if d.Kind != DiagnosticLexical || d.Span != want || d.Recovered {
+			t.Fatalf("lexical diagnostic %q = %+v", input, d)
+		}
+	}
+	got, err := ParseWithDiagnostics("input", "色=", ParseOptions{})
+	if err != nil || got.Root != nil || len(got.Diagnostics) != 1 {
+		t.Fatalf("syntax result = %+v, %v", got, err)
+	}
+	d := got.Diagnostics[0]
+	if d.Kind != DiagnosticSyntax || d.Span != span(4, 4) || !d.Found.End ||
+		d.Recovered || !slices.Equal(d.Expected, []p.Pattern{p.Kind("Word")}) {
+		t.Fatalf("syntax diagnostic = %+v", d)
+	}
+	got, err = ParseWithDiagnostics("input", "色=;;x=y", options)
+	if err != nil || got.Root != nil || len(got.Diagnostics) != 1 || got.Diagnostics[0].Kind != DiagnosticSyntax {
+		t.Fatalf("unowned separator = %+v, %v", got, err)
+	}
+	if _, err := ParseWithDiagnostics("input", "色=青", ParseOptions{Limits: p.Limits{Steps: 1}}); !errors.Is(err, p.ErrLimit) {
+		t.Fatalf("resource error = %v", err)
+	}
+	if _, err := empty.ParseWithDiagnostics("input", "", empty.ParseOptions{}); !errors.Is(err, p.ErrGrammar) || !errors.Is(err, scan.ErrNoRules) {
+		t.Fatalf("lexer construction error = %v", err)
+	}
+}
+
+func TestCleanAndSpeculativeResults(t *testing.T) {
+	options := ParseOptions{Recovery: &RecoverySite{
+		Production: "Record", Field: "value", SyncToken: "Separator",
+	}}
+	for _, input := range []string{"色=青", "色=青;猫=東京", "A = B ; x = y"} {
+		strict, err := Parse("input", input)
+		got, diagnosticErr := ParseWithDiagnostics("input", input, options)
+		if err != nil || diagnosticErr != nil || len(got.Diagnostics) != 0 || !sameRecords(got.Root, strict) {
+			t.Fatalf("valid input %q = %+v, %v, %v", input, got, err, diagnosticErr)
+		}
+	}
+
+	got, err := alternative.ParseWithDiagnostics("input", "色=", alternative.ParseOptions{
+		Recovery: &alternative.RecoverySite{Production: "Record", Field: "value", AtEOF: true},
+	})
+	if err != nil || got.Root == nil || len(got.Diagnostics) != 0 ||
+		got.Root.Fields["rejected"] != nil || len(got.Root.Fields["accepted"]) != 1 ||
+		len(got.Root.Children) != 0 {
+		t.Fatalf("speculative result = %+v, %v", got, err)
+	}
+
+	selected, err := entry.ParseWithDiagnostics("input", "色=", entry.ParseOptions{
+		Recovery: &entry.RecoverySite{Production: "Record", Field: "value", AtEOF: true},
+	})
+	if err != nil || selected.Root == nil || selected.Root.Info().Kind != "Record" ||
+		len(selected.Diagnostics) != 1 || selected.Diagnostics[0].RepairSpan != span(4, 4) {
+		t.Fatalf("selected root recovery = %+v, %v", selected, err)
+	}
+}
+
+func sameRecords(a, b *Node) bool {
+	if a == nil || b == nil || a.Info().Kind != b.Info().Kind || a.Info().Span != b.Info().Span ||
+		!reflect.DeepEqual(a.Tokens, b.Tokens) || len(a.Fields["records"]) != len(b.Fields["records"]) {
+		return false
+	}
+	for i, value := range a.Fields["records"] {
+		record, other := value.Node, b.Fields["records"][i].Node
+		if record.Info().Span != other.Info().Span || record.Info().Kind != other.Info().Kind ||
+			!reflect.DeepEqual(record.Tokens, other.Tokens) || !reflect.DeepEqual(record.Fields, other.Fields) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestBuildersKeepCustomErrorLeaves(t *testing.T) {
+	grammar := p.Grammar{Start: "root", Rules: map[string]p.Rule{
+		"root": p.Make("root", "test", p.Recover("custom", p.Tok(p.Kind("Word")), p.Boundary{})),
+	}}
+	builders := Builders()
+	builders.Error = func(_ string, problem p.Problem) (*Node, error) {
+		return &Node{envelope: tree.NewEnvelope(tree.KindError, problem.Span)}, nil
+	}
+	engine, err := p.Configure(grammar, builders, p.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, _, err := engine.Start(&tokenSource{id: "input"}, "").Run()
+	if err != nil || root == nil || len(root.Children) != 1 || len(root.Children[0].Children) != 1 ||
+		root.Children[0].Children[0].Info().Kind != tree.KindError {
+		t.Fatalf("custom error leaf = %+v, %v", root, err)
+	}
+}
+
+func TestUnsupportedSelectors(t *testing.T) {
+	for _, site := range []RecoverySite{
+		{Production: "Missing", Field: "value", AtEOF: true},
+		{Production: "Record", Field: "missing", AtEOF: true},
+		{Production: "Record", Field: "value"},
+		{Production: "Record", Field: "value", SyncToken: "Separator", AtEOF: true},
+		{Production: "Record", Field: "value", SyncToken: "Space"},
+		{Production: "Record", Field: "value", SyncToken: "$literal0"},
+		{Production: "Optional", Field: "value", AtEOF: true},
+		{Production: "Duplicate", Field: "value", AtEOF: true},
+		{Production: "NullablePrefix", Field: "value", AtEOF: true},
+		{Production: "Composite", Field: "value", AtEOF: true},
+		{Production: "Choice", Field: "value", AtEOF: true},
+		{Production: "NodeCapture", Field: "value", AtEOF: true},
+		{Production: "Repeated", Field: "value", AtEOF: true},
+		{Production: "Lone", Field: "value", AtEOF: true},
+	} {
+		if got, err := ParseWithDiagnostics("input", "色=青", ParseOptions{Recovery: &site}); !errors.Is(err, p.ErrGrammar) || got.Root != nil || len(got.Diagnostics) != 0 {
+			t.Errorf("%+v = %+v, %v", site, got, err)
+		}
+	}
+}

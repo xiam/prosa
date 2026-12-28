@@ -1,0 +1,11 @@
+token Compound = ("a" | "ab") "b"
+token Word = [a-z]+
+token Bounded = "!" [0-9]{2} "?"?
+token Active = "a"
+token Nested = ([a]{25}){40}
+node Entry = (Compound->part | Word->word) "!"
+node BoundedEntry = Bounded->part
+node RootlessSequence = "a" "b"
+node RootlessCapture = "a"->item
+node RootlessNamed = "a"->item | Active
+node NestedEntry = Nested->part

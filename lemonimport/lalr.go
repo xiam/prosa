@@ -89,11 +89,19 @@ type lrModel struct {
 
 	resolved      [][]lrAction       // [state][t] after Lemon S/R + R/R conflict resolution
 	defaultReduce []int              // state -> most frequent ruleID or -1
+	autoReduce    []bool             // state carries a pending shift-reduce action
 	explicitTable []map[int]lrAction // state -> explicit non-default actions
 	effective     [][]lrAction       // [state][t] after %fallback resolution
 
 	nullable []bool
 	firstNT  [][]bool // [nt][termID]
+
+	// Recursive item helpers can participate in shared callers across selected
+	// roots. Recheck entry guards against their original LR call positions.
+	hasRecursivePrefixItems bool
+
+	// Guards on original item alternatives whose shared terminal shift is proved.
+	prefixItemEndGuards map[int][]string
 
 	// reductionGotos[state][ruleID] holds possible states after the reduction.
 	reductionGotos [][]map[int]bool
@@ -852,6 +860,7 @@ func (m *lrModel) resolveAndCompressActions(defaultFile string) error {
 	width := len(m.terms) + 1
 	m.resolved = make([][]lrAction, numStates)
 	m.defaultReduce = make([]int, numStates)
+	m.autoReduce = make([]bool, numStates)
 	m.explicitTable = make([]map[int]lrAction, numStates)
 	m.effective = make([][]lrAction, numStates)
 
@@ -1105,47 +1114,78 @@ func (m *lrModel) resolveAndCompressActions(defaultFile string) error {
 				break
 			}
 		}
-		if autoReduce {
-			for t := range m.effective[st] {
-				m.effective[st][t] = lrAction{kind: actReduce, ruleID: bestRule}
-			}
-			continue
-		}
-
-		// 5. Compute effectiveAction(st, t) using Lemon's yy_find_shift_action:
-		// explicit hit -> explicit action (ACT_ERROR blocks fallback);
-		// explicit miss -> walk %fallback chain checking explicitTable;
-		// chain miss -> defaultReduce[st] if set, else actNone.
+		m.autoReduce[st] = autoReduce
 		for t := 0; t < width; t++ {
-			if act, ok := m.explicitTable[st][t]; ok {
-				m.effective[st][t] = act
-				continue
-			}
-			found := lrAction{kind: actNone}
-			hasFound := false
-			for cur := t; cur != m.termEOF; {
-				fb := m.fallbackNext[cur]
-				if fb < 0 {
-					break
-				}
-				cur = fb
-				if act, ok := m.explicitTable[st][cur]; ok {
-					found = act
-					hasFound = true
-					break
-				}
-			}
-			if hasFound {
-				m.effective[st][t] = found
-			} else if bestRule >= 0 {
-				m.effective[st][t] = lrAction{kind: actReduce, ruleID: bestRule}
-			} else {
-				m.effective[st][t] = lrAction{kind: actNone}
-			}
+			m.effective[st][t], _ = m.actionAt(st, t)
 		}
 	}
 
 	return nil
+}
+
+// actionAt returns Lemon's winning action and the terminal of the explicit
+// table hit, or -1 when no terminal supplied the action. A pending reduction
+// precedes lookup, and any explicit hit ends the fallback search.
+func (m *lrModel) actionAt(state, term int) (lrAction, int) {
+	if !m.autoReduce[state] {
+		for hit := term; hit >= 0; hit = m.fallbackNext[hit] {
+			if action, ok := m.explicitTable[state][hit]; ok {
+				return action, hit
+			}
+		}
+	}
+	if rule := m.defaultReduce[state]; rule >= 0 {
+		return lrAction{kind: actReduce, ruleID: rule}, -1
+	}
+	return lrAction{kind: actNone}, -1
+}
+
+func (m *lrModel) describeAction(state int, action lrAction, hit int) string {
+	switch action.kind {
+	case actShift:
+		return fmt.Sprintf("shift on %s to state %d", m.termName(hit), action.nextState)
+	case actReduce:
+		rule := m.rules[action.ruleID]
+		pos := fmt.Sprintf("%s:%d:%d", rule.lhsPos.File, rule.lhsPos.Line, rule.lhsPos.Col)
+		if m.autoReduce[state] {
+			return fmt.Sprintf("pending reduction of %s at %s", rule.lhs, pos)
+		}
+		if hit >= 0 {
+			return fmt.Sprintf("reduction of %s at %s on %s", rule.lhs, pos, m.termName(hit))
+		}
+		return fmt.Sprintf("default reduction of %s at %s", rule.lhs, pos)
+	case actError:
+		return fmt.Sprintf("explicit error on %s", m.termName(hit))
+	case actAccept:
+		return "accept"
+	default:
+		return "no action"
+	}
+}
+
+// shiftedSymbol checks both the winning terminal and the item transition.
+// Several rules can advance on a single symbol in a merged LR state.
+func (m *lrModel) shiftedSymbol(state, term, symbol int) bool {
+	cached := m.effective[state][term]
+	next, ok := m.transitions[state][symbol]
+	if cached.kind != actShift || !ok || next != cached.nextState {
+		return false
+	}
+	_, hit := m.actionAt(state, term)
+	return m.actionShiftsSymbol(state, cached, hit, symbol)
+}
+
+func (m *lrModel) actionShiftsSymbol(state int, action lrAction, hit, symbol int) bool {
+	next, ok := m.transitions[state][symbol]
+	if !ok || action.kind != actShift || next != action.nextState {
+		return false
+	}
+	for _, member := range m.syms[symbol].members {
+		if member == hit {
+			return true
+		}
+	}
+	return false
 }
 
 // computeFallbackShiftReachability walks backward from effective shifts on a

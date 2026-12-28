@@ -132,7 +132,7 @@ are supported. Literal Unicode scalar values may appear directly between quotes.
 ## Files and namespaces
 
 The entry has one language, an optional version and one root. A fragment is a
-file of imports, classes, patterns, tokens, skips, nodes and expr declarations. An empty or comment-only fragment exports no declarations. Each file has its own
+file of imports, classes, patterns, tokens, skips, nodes, `anyof` declarations, and `expr` declarations. An empty or comment-only fragment exports no declarations. Each file has its own
 namespace. Entry and imported source paths must resolve to regular files. Import paths resolve relative to the importing file. A path ending
 in `.prosa` selects that exact file. For `import "../integer"`, exactly one of
 `../integer.prosa` and `../integer/root.prosa` must exist as a regular file.
@@ -290,7 +290,7 @@ constructors keep their ByteScan lexical expression semantics. A
 [host-bound parser package](go-generation.md#typed-host-bindings)
 likewise leaves the scanner and input handling to its host.
 
-**Nodes and expressions.** A bare name in a node expression refers to a token kind, another node, an `expr` declaration, or the root. In an `expr` declaration, `atom`, `prefix`, `infix`, `postfix`, `left`, `right`, `nonassoc`, and `tail` are contextual clause words rather than globally reserved keywords; only `expr` is reserved. Operator matchers (`op_match`) accept a non-empty quoted literal or a `token` reference. Higher integer precedence binds tighter. Grouping,
+**Nodes and expressions.** A bare name in a node or `anyof` expression refers to a token kind, another `node`, an `anyof` declaration, an `expr` declaration, or the root. In an `expr` declaration, bare names refer to a token kind, a `node`, an `expr` declaration, or the root (`anyof` references are rejected in `expr`), and `atom`, `prefix`, `infix`, `postfix`, `left`, `right`, `nonassoc`, and `tail` are contextual clause words rather than globally reserved keywords; `anyof` and `expr` are reserved. Operator matchers (`op_match`) accept a non-empty quoted literal or a `token` reference. Higher integer precedence binds tighter. Grouping,
 counts, sequence and choice have the same precedence as in lexical expressions.
 Only a named node constructs a tree node. Prefix `&` (positive lookahead) and
 `!` (negative lookahead) test the next significant token without consuming it;
@@ -332,8 +332,7 @@ Each choice tries its alternatives from the same significant-token position.
 The effect of `|` in a node, root or expression body depends on the effective
 [Go choice configuration](go-generation.md#choice-configuration) of the rule
 that declares it. A referenced rule uses its own configuration. The table
-describes choices without host-supplied recovery or multiple readings from
-the same operand.
+describes ordinary choices with recovery disabled and one reading per operand.
 
 | Policy | Local decision | What reaches the enclosing sequence |
 | --- | --- | --- |
@@ -351,13 +350,65 @@ survive a rollback confined to the nested choice.
 A local winner can still fail at the next term or leave extra tokens at the
 end of the parse. Failure of that continuation never reopens the completed
 choice. An enclosing choice may still try an arm from its own entry if its
-policy allows it. A Prosa choice emits one reading in standalone parsing.
-LeafKit's separate `All` policy can carry multiple local exits forward and
-retain readings that satisfy the enclosing syntax and EOF. `all` is rejected as a
-Prosa generation option. If a host supplies a LeafKit operand with recovery,
-LeafKit's recovery rules apply. In particular, `longest` prefers a clean exit
-to a repaired exit before comparing byte endpoints (LeafKit v0.1.1
-`chart.longest`).
+policy allows it. Ordinary `node`, `expr`, and `root` choices emit one reading
+in standalone parsing; `all` is rejected as a whole-grammar `-choice-policy`
+generation option.
+
+### Ambiguous declarations (`anyof`)
+
+An `anyof` declaration keeps every top-level alternative that fits the complete
+input:
+
+```prosa
+anyof Name = alternative | alternative | ...
+```
+
+- `anyof` is a reserved declaration keyword (alongside `node`, `expr`, and
+  `root`). It declares a node of kind `Name` (with host bindings, the
+  binding's `slot` and `kind`), and captures work as in `node`.
+- A reading survives when it and the rest of the grammar consume the complete
+  input and no enclosing `longest` choice discards it (which is refused at
+  check/generation time).
+- One surviving reading produces an ordinary `Name` node.
+- Two or more surviving readings covering the same span produce one node of
+  kind `leafkit:ambiguity` in place of the `Name` node. Its `Children` are the
+  surviving `Name` nodes in alternative order, then LeafKit's split-position
+  and derivation order within one alternative. Its `Fields` map is empty.
+- When surviving readings end at different positions, LeafKit reports the
+  ambiguity higher in the tree, up to the whole input. `Parse` and
+  `ParseWithDiagnostics` return that `leafkit:ambiguity` node directly with
+  the grammar-root readings as children (without the synthetic `$file`
+  wrapper) and the span of those readings.
+- No surviving reading is an ordinary syntax failure.
+- A choice nested inside an `anyof` alternative keeps the declaration's
+  effective choice policy (`first` or `longest`): the grammar option, or with
+  host bindings the declaration's binding. Top-level alternatives of an `anyof` rule are
+  never reported as shadowed by `prosa check`, while nested choices inside an
+  `anyof` alternative are still analysed.
+- Readings can share child nodes, forming a read-only graph rather than a
+  strict tree; callers must not mutate returned nodes in place.
+- Existing recursion and list checks apply unchanged (left-recursive `anyof`
+  rules stay rejected).
+- Host generation (`-bindings`) accepts `anyof` when the declaration's rule
+  binding, explicit or from `defaultRules`, gives `slot` and `kind`. A
+  transparent binding is refused at the declaration. The host supplies the
+  ambiguity builder and handles whole-input ambiguity roots
+  ([host contract](go-generation.md#ambiguous-declarations-anyof)).
+- **Refused cases:** `prosa check` and `prosa generate-go` refuse `anyof`
+  (1) when reachable from any alternative of a choice with effective policy
+  `longest` (from `-choice-policy`, `defaultRules.choicePolicy`, or a rule's
+  `choicePolicy`), (2) when referenced by an `expr` atom or operator, and
+  (3) as the effective entry rule (`root`, `-entry-rule`, or `-select`). These
+  refusals apply with and without `-bindings`. At parse time,
+  `ParseWithDiagnostics` refuses recovery (`parser.ErrGrammar`) when
+  `RecoverySite.Production` is an `anyof` rule or a production reachable from
+  one.
+
+When a caller enables
+[scoped recovery](go-generation.md#structured-diagnostics-and-scoped-recovery)
+or a host supplies a recovering operand, LeafKit applies its recovery rules.
+In particular, `longest` prefers a clean exit to a repaired exit before
+comparing byte endpoints (LeafKit v0.1.1 `chart.longest`).
 
 These rules follow the pinned LeafKit choice contract
 (`TestNestedFirstCommitment`, `TestLongestKeepsOneReadingAndBreaksTiesByArm`).
@@ -406,6 +457,39 @@ An absent optional field or empty list contributes zero values. For
 The failed assignment trial at `red,` contributes no second copy of `red`.
 Empty input leaves both fields empty. See
 [Go field representation](go-generation.md#standalone-parsers-and-matchers).
+
+### Directly recursive lists
+
+Standalone Go generation admits a directly recursive `node` or `root` with
+two arms. The first arm starts with an uncaptured self-reference, then takes one
+uncaptured nonempty literal separator and one item. The second arm takes the same
+item. An item is a nonempty literal, a named token, or a node reference proven to
+consume at least one token. Both items may use the same field name to collect
+their values, as in this list of names.
+
+```prosa
+token Name = [a-z]+
+node List = List "," Name->items | Name->items
+```
+
+This declaration recognizes the same list as
+`Name->items ("," Name->items)*` under both `first` and `longest`. A selected
+`List` parses `a` as one `List` node spanning `[0,1)` with one item spanning
+`[0,1)`. It parses `a,b` as one `List` node spanning `[0,3)` with `a` then
+`b` in `items`, at `[0,1)` and `[2,3)`. A captured node item keeps its
+own tree and span. Without arrows, ordinary uncaptured token and child
+handling applies. Separators add no field. A list tail that takes its
+separator requires another item. An item node can consume the same spelling
+under its own recognition rules. For example, an item defined as `Name ","?`
+can consume the comma in `a,` as part of a single item.
+
+The selected entry must prove that the list's separator cannot also start a
+caller's continuation. For example, `Entry = List ";"` can use the list.
+`Entry = List "," Name` is rejected at the `List` reference. Its input `a,b`
+could otherwise have a reading with `a` in the list and `b` in the caller,
+which greedy repetition would consume inside the list. The same check applies
+through nested calls and nullable suffixes. See the
+[Go generation proof](go-generation.md#directly-recursive-list-lowering).
 
 ### Worked recognition traces
 

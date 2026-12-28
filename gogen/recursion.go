@@ -37,7 +37,7 @@ func hostRuleProvesTokenTake(ruleExpr string) bool {
 }
 
 func isParserRuleKind(kind string) bool {
-	return kind == "node" || kind == "root" || kind == "expr"
+	return kind == "node" || kind == "anyof" || kind == "root" || kind == "expr"
 }
 
 // validateRecursion separates construction cycles from zero-progress cycles.

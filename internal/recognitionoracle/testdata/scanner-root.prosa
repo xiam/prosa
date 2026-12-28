@@ -1,0 +1,4 @@
+language Scanner
+token Hidden = "ab"
+token Active = "a"
+root Entry = "a"->item ("b" | "c")

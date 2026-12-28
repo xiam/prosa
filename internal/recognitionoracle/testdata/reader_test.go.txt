@@ -1,0 +1,119 @@
+package generated
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"testing"
+
+	p "github.com/xiam/leafkit/parser"
+	"github.com/xiam/leafkit/tree"
+)
+
+type fixture struct {
+	ID    string `json:"id"`
+	Input string `json:"input"`
+	Steps int    `json:"steps"`
+}
+
+type observedSlice struct {
+	Kind  string `json:"kind"`
+	Bytes [2]int `json:"bytes"`
+	Text  string `json:"text"`
+}
+
+type observedTree struct {
+	observedSlice
+	Fields map[string][]observedSlice `json:"fields,omitempty"`
+}
+
+type observation struct {
+	Status string        `json:"status"`
+	Tree   *observedTree `json:"tree,omitempty"`
+}
+
+func boundedParse(input string, steps int) (*Node, error) {
+	const source = "parity"
+	tokens, err := Tokens(source, input)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := p.Configure(Grammar(), Builders(), p.Limits{Steps: steps})
+	if err != nil {
+		return nil, err
+	}
+	root, _, err := engine.Start(&tokenSource{source, tokens, len(input)}, "").Run()
+	if err != nil {
+		return nil, err
+	}
+	return root.Children[0], nil
+}
+
+func TestObserveGeneratedParser(t *testing.T) {
+	data, err := os.ReadFile("fixtures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []fixture
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	results := make(map[string]observation)
+	for _, c := range cases {
+		var root *Node
+		if c.Steps == 0 {
+			root, err = Parse("parity", c.Input)
+		} else {
+			root, err = boundedParse(c.Input, c.Steps)
+		}
+		switch {
+		case errors.Is(err, p.ErrLimit):
+			results[c.ID] = observation{Status: "runtime-limit"}
+		case errors.Is(err, p.ErrGrammar), errors.Is(err, p.ErrSource):
+			t.Fatalf("fixture %s: generated parser infrastructure: %v", c.ID, err)
+		case err != nil:
+			// For syntax failures the generated Error builder returns a
+			// diagnostic through LeafKit's construction-error wrapper.
+			results[c.ID] = observation{Status: "reject"}
+		default:
+			results[c.ID] = observation{Status: "accept", Tree: observeTree(t, c, root)}
+		}
+	}
+	data, err = json.Marshal(results)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("observations.json", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func observeTree(t *testing.T, c fixture, root *Node) *observedTree {
+	t.Helper()
+	slice := func(kind string, span tree.Span) observedSlice {
+		t.Helper()
+		if span.Source != "parity" || span.Start < 0 || span.End < span.Start || span.End > len(c.Input) {
+			t.Fatalf("fixture %s: invalid span %v", c.ID, span)
+		}
+		return observedSlice{Kind: kind, Bytes: [2]int{span.Start, span.End}, Text: c.Input[span.Start:span.End]}
+	}
+	info := root.Info()
+	result := &observedTree{observedSlice: slice(string(info.Kind), info.Span)}
+	for name, values := range root.Fields {
+		if result.Fields == nil {
+			result.Fields = make(map[string][]observedSlice)
+		}
+		for _, value := range values {
+			if value.Token == nil || value.Node != nil {
+				t.Fatalf("fixture %s: field %q contains a non-token value", c.ID, name)
+			}
+			token := value.Token
+			item := slice(string(token.Kind), token.Span)
+			if token.Text != item.Text {
+				t.Fatalf("fixture %s: field %q text %q differs from source slice %q", c.ID, name, token.Text, item.Text)
+			}
+			result.Fields[name] = append(result.Fields[name], item)
+		}
+	}
+	return result
+}

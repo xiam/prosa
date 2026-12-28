@@ -245,6 +245,13 @@ func (p *lemonParser) parseDirective() error {
 				p.next()
 				break
 			}
+			if t.kind == tokPipe && len(members) > 0 {
+				p.next()
+				t = p.peek()
+				if t.kind != tokIdent {
+					return newSourceError(t.pos, "expected terminal after '|' in %%token_class %s, got %q", ct.text, t.text)
+				}
+			}
 			if t.kind != tokIdent {
 				return newSourceError(t.pos, "expected terminal or '.' in %%token_class %s, got %q", ct.text, t.text)
 			}
@@ -357,6 +364,31 @@ func (p *lemonParser) parseDirective() error {
 		}
 		p.next()
 		p.g.Directives = append(p.g.Directives, DirectiveRef{Name: dir, Symbol: st.text, Line: dt.pos.Line, Col: dt.pos.Col})
+		return nil
+
+	case "%realloc", "%free":
+		var name string
+		t := p.peek()
+		switch t.kind {
+		case tokQuoted:
+			p.next()
+			name = t.text[1 : len(t.text)-1]
+			if !isValidLemonIdent(name) {
+				return newSourceError(t.pos, "%s quoted argument must be a valid identifier", dir)
+			}
+		case tokCodeBlock, tokIdent:
+			var err error
+			name, err = p.parseBracedOrIdentArg(dir, dt.pos)
+			if err != nil {
+				return err
+			}
+		default:
+			return newSourceError(dt.pos, "%s expects a bare, braced, or quoted identifier", dir)
+		}
+		if p.peek().kind == tokDot {
+			return newSourceError(p.peek().pos, "unexpected '.' after %s %s; Lemon allocator declarations are undotted", dir, name)
+		}
+		p.g.Directives = append(p.g.Directives, DirectiveRef{Name: dir, Symbol: name, Line: dt.pos.Line, Col: dt.pos.Col})
 		return nil
 
 	case "%name", "%token_prefix":

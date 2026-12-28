@@ -2,6 +2,7 @@ package lemonimport
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -288,7 +289,7 @@ func emitProsa(
 				pos := Pos{File: g.Filename, Line: p.Line, Col: p.Col}
 				return "", newSourceError(pos, "cannot preserve the empty branch of expression atom %s in %s", spec.Atom, p.Name)
 			}
-			rendered, err := formatExprSpec(g, spec, nameMap, inClosure, coreName, purelyEmpty, nullable)
+			rendered, err := formatExprSpec(g, spec, nameMap, inClosure, coreName, purelyEmpty, nullable, emptyGuards, first, formatBaseSym)
 			if err != nil {
 				return "", err
 			}
@@ -392,7 +393,7 @@ func emitProsa(
 	return b.String(), nil
 }
 
-func formatExprSpec(g *Grammar, spec ExprSpec, nameMap map[string]string, inClosure map[string]bool, coreName map[string]string, purelyEmpty, nullable map[string]bool) (string, error) {
+func formatExprSpec(g *Grammar, spec ExprSpec, nameMap map[string]string, inClosure map[string]bool, coreName map[string]string, purelyEmpty, nullable map[string]bool, emptyGuards map[string][]string, first map[string]map[string]bool, formatBaseSym func(RHSSymbol) string) (string, error) {
 	var b strings.Builder
 	exprName := mappedName(nameMap, spec.Name)
 	atomName := mappedName(nameMap, spec.Atom)
@@ -411,9 +412,15 @@ func formatExprSpec(g *Grammar, spec ExprSpec, nameMap map[string]string, inClos
 		case "postfix":
 			if len(op.TailAlts) == 0 {
 				fmt.Fprintf(&b, "  postfix %d %s as %s;\n", op.Power, tokStr, op.Kind)
+			} else if op.sharedLead || len(op.postfixHelperTails) != 0 {
+				tail, err := formatConsumingPostfixTail(g, spec.Owner, op, nameMap, nullable, purelyEmpty, emptyGuards, first, formatBaseSym)
+				if err != nil {
+					return "", err
+				}
+				fmt.Fprintf(&b, "  postfix %d %s as %s tail %s;\n", op.Power, tokStr, op.Kind, tail)
 			} else {
 				tailParts := make([]string, 0, len(op.TailAlts))
-				for _, alt := range op.TailAlts {
+				for i, alt := range op.TailAlts {
 					parts := make([]string, 0, len(alt))
 					for _, s := range alt {
 						// Tail references use the consuming core. Even an unguarded
@@ -447,6 +454,13 @@ func formatExprSpec(g *Grammar, spec ExprSpec, nameMap map[string]string, inClos
 							parts = append(parts, mappedName(nameMap, s.Name))
 						}
 					}
+					if slices.Contains(op.aliasSuffixAlts, i) {
+						// Parse the operand once before testing the marker. A
+						// first-choice parser commits after seeing that operand.
+						last := len(parts) - 2
+						marker := parts[last]
+						parts = append(parts[:last], fmt.Sprintf("(%s %s | !%s)", marker, parts[last+1], marker))
+					}
 					if len(parts) > 0 {
 						tailParts = append(tailParts, strings.Join(parts, " "))
 					}
@@ -461,6 +475,153 @@ func formatExprSpec(g *Grammar, spec ExprSpec, nameMap map[string]string, inClos
 	}
 	b.WriteString("}\n")
 	return b.String(), nil
+}
+
+type postfixTailPart struct {
+	text  string
+	first []string
+	pos   Pos
+}
+
+func formatConsumingPostfixTail(g *Grammar, expr string, op ExprOpSpec, nameMap map[string]string, nullable, purelyEmpty map[string]bool, emptyGuards map[string][]string, first map[string]map[string]bool, formatBaseSym func(RHSSymbol) string) (string, error) {
+	var tails [][]postfixTailPart
+	for altIndex, alt := range op.TailAlts {
+		var parts []postfixTailPart
+		for i, sym := range alt {
+			if symIsPureLookahead(sym) {
+				// The nonassociative guard follows a consuming operand.
+				parts[len(parts)-1].text += " " + formatLookaheadNot(sym.GuardNot, nameMap)
+				continue
+			}
+			base := formatBaseSym(sym)
+			starts := maps.Clone(first[sym.Name])
+			if members, terminal := symTerminalNames(g, sym); terminal || g.ByName[sym.Name] == nil {
+				if !terminal {
+					members = []string{sym.Name}
+				}
+				starts = make(map[string]bool, len(members))
+				for _, token := range members {
+					starts[mappedName(nameMap, token)] = true
+				}
+			}
+			for _, token := range sym.GuardNot {
+				delete(starts, mappedName(nameMap, token))
+			}
+
+			if nullable[sym.Name] {
+				// The empty payload is valid only when the next token is
+				// the required delimiter. Keep the delimiter outside the
+				// optional branch so both paths have to consume it.
+				if i+1 >= len(alt) {
+					return "", newSourceError(sym.Pos, "nullable postfix tail child %s in %s requires a following terminal", sym.Name, expr)
+				}
+				next := alt[i+1]
+				closers, terminal := symTerminalNames(g, next)
+				if !terminal && g.ByName[next.Name] == nil {
+					closers = []string{next.Name}
+				}
+				if len(closers) == 0 {
+					return "", newSourceError(sym.Pos, "nullable postfix tail child %s in %s requires a following terminal", sym.Name, expr)
+				}
+				for _, token := range closers {
+					mapped := mappedName(nameMap, token)
+					if starts[mapped] || slices.Contains(emptyGuards[sym.Name], token) || slices.Contains(sym.GuardNot, token) {
+						return "", newSourceError(sym.Pos, "nullable postfix tail child %s in %s conflicts with the following terminal %s", sym.Name, expr, token)
+					}
+					starts[mapped] = true
+				}
+				empty := "&" + formatBaseSym(next)
+				if purelyEmpty[sym.Name] {
+					base = empty
+				} else {
+					base = "(" + base + " | " + empty + ")"
+				}
+			}
+			if guard := formatLookaheadNot(sym.GuardNot, nameMap); guard != "" {
+				base = guard + " " + base
+			}
+			if len(starts) == 0 {
+				return "", newSourceError(sym.Pos, "cannot prove the entry of postfix tail symbol %s in %s", sym.Name, expr)
+			}
+			parts = append(parts, postfixTailPart{text: base, first: slices.Sorted(maps.Keys(starts)), pos: sym.Pos})
+		}
+		if slices.Contains(op.aliasSuffixAlts, altIndex) {
+			tails = append(tails, parts[:len(parts)-2])
+		}
+		tails = append(tails, parts)
+	}
+	return factorOperatorTails(tails, op.Token, expr, op.sharedLead, Pos{})
+}
+
+// Factor the common prefix before choosing a tail. Each remaining
+// choice is decided by the next token under either choice policy.
+func factorOperatorTails(tails [][]postfixTailPart, lead, expr string, shared bool, prefixPos Pos) (string, error) {
+	if len(tails) == 1 {
+		parts := make([]string, 0, len(tails[0]))
+		for _, part := range tails[0] {
+			parts = append(parts, part.text)
+		}
+		return strings.Join(parts, " "), nil
+	}
+	type branch struct {
+		head postfixTailPart
+		rest [][]postfixTailPart
+	}
+	var branches []branch
+	byHead := map[string]int{}
+	byToken := map[string]postfixTailPart{}
+	ends := 0
+	for _, tail := range tails {
+		if len(tail) == 0 {
+			ends++
+			continue
+		}
+		head := tail[0]
+		index, exists := byHead[head.text]
+		if !exists {
+			for _, token := range head.first {
+				if previous, ok := byToken[token]; ok {
+					return "", newSourceError(head.pos, "operator tails after %s in %s overlap on %s with the continuation at %s", lead, expr, token, previous.pos.format(""))
+				}
+				byToken[token] = head
+			}
+			index = len(branches)
+			byHead[head.text] = index
+			branches = append(branches, branch{head: head})
+		}
+		branches[index].rest = append(branches[index].rest, tail[1:])
+	}
+	if ends > 1 && shared {
+		return "", newSourceError(prefixPos, "indistinguishable operator tails after %s in expr %s", lead, expr)
+	}
+	if len(branches) == 0 {
+		return "", nil
+	}
+	if ends > 0 && !shared {
+		return "", newSourceError(branches[0].head.pos, "postfix helper tail after %s in %s has a shorter competing alternative", lead, expr)
+	}
+	choices := make([]string, 0, len(branches)+1)
+	for _, branch := range branches {
+		rest, err := factorOperatorTails(branch.rest, lead, expr, shared, branch.head.pos)
+		if err != nil {
+			return "", err
+		}
+		part := branch.head.text
+		if rest != "" {
+			part += " " + rest
+		}
+		choices = append(choices, part)
+	}
+	if ends > 0 {
+		// A matching extension owns the next token. Guard the empty arm
+		// even under longest choice, where an incomplete extension
+		// would otherwise fall back to the completed shorter operator.
+		choices = append(choices, formatLookaheadNot(slices.Sorted(maps.Keys(byToken)), nil))
+	}
+	if len(choices) == 1 {
+		return choices[0], nil
+	}
+	return "(" + strings.Join(choices, " | ") + ")", nil
 }
 
 type factoredAlt struct {

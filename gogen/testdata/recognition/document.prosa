@@ -1,0 +1,6 @@
+token Word = [\p{L}] [\p{L} | \p{M}]*
+token Equals = "="
+token Comma = ","
+skip Space = " "+
+node Entry = Word->key (Equals Word->value)?
+node Document = Entry->entries (Comma Entry->entries)*

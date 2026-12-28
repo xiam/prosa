@@ -11,27 +11,129 @@ func(n *Node)Info()tree.Envelope{return n.envelope}
 func(n *Node)Child(i int)(tree.Node,bool){if i<0||i>=len(n.Children){return nil,false};return n.Children[i],true}
 // Builders can be replaced by a consumer that needs concrete AST node types.
 func Builders()p.Builders[*Node]{
- return p.Builders[*Node]{Node:func(b p.Build[*Node])(*Node,error){
-  n:=&Node{envelope:tree.NewEnvelope(b.Kind,b.Span),Fields:map[string][]Value{}}
-  for i:=0;i<b.Tokens.Len();i++{t,_:=b.Tokens.At(i);n.Tokens=append(n.Tokens,t)}
-  for _,field:=range b.Fields{
-   n.Children=append(n.Children,field.Nodes...)
-   if field.Name==""{continue}
-   for _,child:=range field.Nodes{n.Fields[field.Name]=append(n.Fields[field.Name],Value{Node:child})}
-   if len(field.Nodes)==0{for i:=0;i<field.Tokens.Len();i++{t,_:=field.Tokens.At(i);n.Fields[field.Name]=append(n.Fields[field.Name],Value{Token:&t})}}
-  }
-  return n,nil
- },File:func(span tree.Span,children []*Node,_ []p.Trivia)(*Node,error){return &Node{envelope:tree.NewEnvelope("$file",span),Children:children},nil},
- Error:func(_ string,problem p.Problem)(*Node,error){return nil,fmt.Errorf("parse: %v",problem)},
+ return p.Builders[*Node]{
+  Node:func(b p.Build[*Node])(*Node,error){return prosaBuildNode(b,false),nil},
+  File:func(span tree.Span,children []*Node,_ []p.Trivia)(*Node,error){
+   return &Node{envelope:tree.NewEnvelope("$file",span),Children:children},nil
+  },{{if .HasAnyof}}
+  Ambiguity:func(_ string,span tree.Span,alts []*Node)(*Node,error){
+   return &Node{envelope:tree.NewEnvelope(tree.KindAmbiguity,span),Children:alts,Fields:map[string][]Value{}},nil
+  },{{end}}
+  Error:func(_ string,problem p.Problem)(*Node,error){return nil,fmt.Errorf("parse: %v",problem)},
  }
 }
+
+func prosaBuildNode(b p.Build[*Node],omitRecovery bool)*Node{
+ n:=&Node{envelope:tree.NewEnvelope(b.Kind,b.Span),Fields:map[string][]Value{}}
+ for i:=0;i<b.Tokens.Len();i++{
+  token,_:=b.Tokens.At(i)
+  n.Tokens=append(n.Tokens,token)
+ }
+ for _,field:=range b.Fields{
+  for _,child:=range field.Nodes{
+   if omitRecovery && child.Info().Kind==tree.KindError{continue}
+   n.Children=append(n.Children,child)
+   if field.Name!=""{n.Fields[field.Name]=append(n.Fields[field.Name],Value{Node:child})}
+  }
+  if field.Name!="" && len(field.Nodes)==0{
+   for i:=0;i<field.Tokens.Len();i++{
+    tok,_:=field.Tokens.At(i)
+    n.Fields[field.Name]=append(n.Fields[field.Name],Value{Token:&tok})
+   }
+  }
+ }
+ return n
+}
+
+// ScanLimits bounds a whole input and the source bytes used by one open token.
+// A zero field leaves that limit unset. Negative fields are invalid.
+type ScanLimits struct {
+ MaxInputBytes int
+ MaxTokenBytes int
+}
+
+// LimitStage identifies which stage exhausted a resource limit.
+type LimitStage string
+
+const (
+ LimitInput LimitStage = "input"
+ LimitScanner LimitStage = "scanner"
+ LimitParser LimitStage = "parser"
+)
+
+// LimitError reports budget exhaustion. It matches parser.ErrLimit and
+// preserves the underlying error, including bytescan.ErrTokenTooLarge.
+type LimitError struct {
+ Stage LimitStage
+ Err error
+}
+
+func (e *LimitError) Error() string { return fmt.Sprintf("%s: %v", e.Stage, e.Err) }
+func (e *LimitError) Unwrap() error { return e.Err }
+func (e *LimitError) Is(target error) bool { return target == p.ErrLimit }
+
 {{if .HasSkips}}// Tokens lexes target input, omitting skipped trivia while preserving byte spans.
 {{else}}// Tokens lexes without discarding any target input, including whitespace.
 {{end}}func Tokens(source,input string)([]p.Token,error){
- if !utf8.ValidString(input){return nil,fmt.Errorf("%s: invalid UTF-8",source)}
- lexer:=Lexer(strings.NewReader(input));var tokens []p.Token
- for{t,err:=lexer.Next();if err==io.EOF{break};if err!=nil{return nil,err};if t.Type()==scan.TokenTypeUnknown{return nil,fmt.Errorf("%s:%d: no token for %q",source,t.ByteOffset(),t.Text())};{{if .HasSkips}}if prosaSkipTokens[t.Type()]{continue};{{end}}tokens=append(tokens,p.Token{Kind:prosaTokenKinds[t.Type()],Text:t.Text(),Span:tree.Span{Source:tree.SourceID(source),Start:t.ByteOffset(),End:t.ByteOffset()+len(t.Text())}})}
- return tokens,nil
+ return TokensWithLimits(source, input, ScanLimits{})
+}
+
+// TokensWithLimits lexes like Tokens and applies independent input and token limits.
+func TokensWithLimits(source, input string, limits ScanLimits) ([]p.Token, error) {
+ tokens, _, err := prosaTokens(source, input, limits)
+ return tokens, err
+}
+
+func prosaTokens(source, input string, limits ScanLimits) ([]p.Token, *tree.Span, error) {
+ if limits.MaxInputBytes < 0 || limits.MaxTokenBytes < 0 {
+  return nil, nil, fmt.Errorf("%w: negative scan limit", p.ErrGrammar)
+ }
+ if limits.MaxInputBytes > 0 && len(input) > limits.MaxInputBytes {
+  return nil, nil, &LimitError{
+   Stage: LimitInput,
+   Err: fmt.Errorf("%s: input has %d bytes, limit is %d", source, len(input), limits.MaxInputBytes),
+  }
+ }
+ id := tree.SourceID(source)
+ if !utf8.ValidString(input){
+  for offset, runeValue := range input {
+   if runeValue != utf8.RuneError { continue }
+   _,width := utf8.DecodeRuneInString(input[offset:])
+   if width == 1 {
+    return nil,&tree.Span{Source:id,Start:offset,End:offset+1},fmt.Errorf("%s: invalid UTF-8",source)
+   }
+  }
+ }
+ reader := strings.NewReader(input)
+ var lexer *scan.Scanner
+ if limits.MaxTokenBytes > 0 {
+  // Give ByteScan room to read the rune that trips its token guard even
+  // when the scanner's context window already holds committed tokens.
+  inputCursor := cursor.NewReader(reader)
+  lexer = prosaRegisterLexerRules(scan.NewWithCursorOptions(inputCursor, scan.WithMaxTokenBytes(limits.MaxTokenBytes)))
+ } else {
+  lexer = Lexer(reader)
+ }
+ var tokens []p.Token
+ for{
+  t,err:=lexer.Next()
+  if err==io.EOF{break}
+  if err != nil {
+   if errors.Is(err, scan.ErrTokenTooLarge) {
+    return nil, nil, &LimitError{Stage: LimitScanner, Err: err}
+   }
+   return nil, nil, err
+  }
+  kind:=t.Type()
+  {{if .HasSkips}}if prosaSkipTokens[kind]{continue}
+  {{end}}text:=t.Text()
+  span:=tree.Span{Source:id,Start:t.ByteOffset(),End:t.Span().End().ByteOffset()}
+  if kind==scan.TokenTypeUnknown{
+   return nil,&tree.Span{Source:id,Start:span.Start,End:span.End},fmt.Errorf("%s:%d: no token for %q",source,span.Start,text)
+  }
+  tokens=append(tokens,p.Token{Kind:prosaTokenKinds[kind],Text:text,Span:span})
+ }
+ return tokens,nil,nil
 }
 type tokenSource struct{id tree.SourceID;tokens []p.Token;end int}
 func(s *tokenSource)Begin()(tree.SourceID,p.Mark){return s.id,p.Mark{}}
@@ -45,3 +147,172 @@ func prosaEmptyLex()scan.Rule{return core.Optional(core.Rune(core.Class(func(run
 {{if .NeedFold}}func prosaFold(c core.Class)core.Class{return func(r rune)bool{if c(r){return true};for v:=unicode.SimpleFold(r);v!=r;v=unicode.SimpleFold(v){if c(v){return true}};return false}}
 {{end}}{{if .NeedASCIIFold}}func prosaASCIIFold(c core.Class)core.Class{return func(r rune)bool{if c(r){return true};if r>='a'&&r<='z'{return c(r-('a'-'A'))};if r>='A'&&r<='Z'{return c(r+('a'-'A'))};return false}}
 {{end}}
+
+{{if .Start}}
+// DiagnosticKind classifies an input problem reported by ParseWithDiagnostics.
+type DiagnosticKind string
+const (
+ DiagnosticLexical DiagnosticKind = "lexical"
+ DiagnosticSyntax DiagnosticKind = "syntax"
+ DiagnosticMissingValue DiagnosticKind = "missing-value"
+)
+
+// Diagnostic reports the offending bytes or a zero-width syntax point at EOF.
+// RepairSpan is the skipped byte range when Recovered is true.
+type Diagnostic struct {
+ Kind DiagnosticKind
+ Span tree.Span
+ Expected []p.Pattern
+ Found p.Look
+ Recovered bool
+ RepairSpan tree.Span
+ Message string
+}
+
+// RecoverySite names a required capture in an emitted production.
+// Select a declared separator with SyncToken or select EOF with AtEOF.
+type RecoverySite struct {
+ Production string
+ Field string
+ SyncToken p.TokenKind
+ AtEOF bool
+}
+
+// ParseOptions controls scoped recovery and LeafKit resource limits.
+// With no Recovery, syntax failures are reported without a repaired tree.
+type ParseOptions struct {
+ Recovery *RecoverySite
+ Limits p.Limits
+}
+
+// ParseResult contains a complete root when recognition succeeds. A root may
+// be accompanied by diagnostics for omitted fields.
+type ParseResult struct {
+ Root *Node
+ Diagnostics []Diagnostic
+}
+
+type prosaRecoveryProduction struct {
+ rule string
+ fields map[string]bool
+ build func(func(string,p.Rule)p.Rule)p.Rule
+}
+var prosaRecoveryProductions = map[string]prosaRecoveryProduction{
+ {{range .Recovery}}{{printf "%q" .Production}}:{
+  rule:{{printf "%q" .Rule}},
+  fields:map[string]bool{ {{range .Fields}}{{printf "%q" .}}:true,{{end}} },
+  build:func(recoverCapture func(string,p.Rule)p.Rule)p.Rule{return {{.Body}}},
+ },{{end}}
+}
+var prosaRecoverySeparators = map[p.TokenKind]bool{
+ {{range .Tokens}}{{if .Named}}{{printf "%q" .Public}}:true,{{end}}{{end}}
+}
+
+func prosaRecoverGrammar(grammar p.Grammar, selection RecoverySite)(p.Grammar,error){
+ production,ok := prosaRecoveryProductions[selection.Production]
+ if !ok || !production.fields[selection.Field]{
+  return p.Grammar{},fmt.Errorf("%w: unsupported recovery capture %q in production %q",p.ErrGrammar,selection.Field,selection.Production)
+ }
+ var boundary p.Boundary
+ switch{
+ case selection.AtEOF && selection.SyncToken == "":
+ case !selection.AtEOF && prosaRecoverySeparators[selection.SyncToken]:
+  boundary.At = []p.Pattern{p.Kind(selection.SyncToken)}
+ default:
+  return p.Grammar{},fmt.Errorf("%w: select a declared separator token or EOF for recovery",p.ErrGrammar)
+ }
+ grammar.Rules[production.rule] = production.build(func(field string, capture p.Rule)p.Rule{
+  if field==selection.Field {return p.Recover("$prosaMissingValue",capture,boundary)}
+  return capture
+ })
+ if production.rule == {{printf "%q" .StartRule}}{
+  grammar.Rules[grammar.Start] = grammar.Rules[production.rule]
+ }
+ return grammar,nil
+}
+
+// Stop at the file-level failure without formatting its discarded suffix.
+var prosaSyntaxFailure = errors.New("syntax diagnostic")
+
+// ParseWithDiagnostics consumes complete input, reporting lexical and syntax
+// failures in the result. Configuration, resource and construction failures
+// are returned as Go errors.
+func ParseWithDiagnostics(source,input string, options ParseOptions)(ParseResult,error){
+ return ParseWithDiagnosticsAndScanLimits(source, input, options, ScanLimits{})
+}
+
+// ParseWithDiagnosticsAndScanLimits also applies whole-input and open-token limits
+// before LeafKit receives the buffered tokens.
+func ParseWithDiagnosticsAndScanLimits(source, input string, options ParseOptions, limits ScanLimits) (ParseResult, error) {
+ grammar:=Grammar()
+ if options.Recovery!=nil{
+  var err error
+  grammar,err=prosaRecoverGrammar(grammar,*options.Recovery)
+  if err!=nil{return ParseResult{},err}
+ }
+ var result ParseResult
+ var syntax Diagnostic
+ builders:=Builders()
+ builders.Node=func(b p.Build[*Node])(*Node,error){return prosaBuildNode(b,true),nil}
+ builders.Error=func(slot string,problem p.Problem)(*Node,error){
+  span:=problem.Found.Point
+  if !problem.Found.End{span=problem.Found.Token.Span}
+  diagnostic:=Diagnostic{Kind:DiagnosticSyntax,Span:span,Expected:problem.Expected,Found:problem.Found}
+  if slot=="file"{
+   syntax=diagnostic
+   return nil,prosaSyntaxFailure
+  }
+  diagnostic.Kind=DiagnosticMissingValue
+  diagnostic.Recovered=true
+  diagnostic.RepairSpan=problem.Span
+  result.Diagnostics=append(result.Diagnostics,diagnostic)
+  // The tree builder keeps the completed captures and omits this error leaf.
+  return &Node{envelope:tree.NewEnvelope(tree.KindError,problem.Span)},nil
+ }
+ engine,err:=p.Configure(grammar,builders,options.Limits)
+ if err!=nil{return ParseResult{},err}
+ tokens,lexicalSpan,err:=prosaTokens(source,input,limits)
+ if lexicalSpan!=nil{
+  return ParseResult{Diagnostics:[]Diagnostic{ {Kind:DiagnosticLexical,Span:*lexicalSpan,Message:err.Error()}}},nil
+ }
+ if errors.Is(err,scan.ErrNoRules){return ParseResult{},fmt.Errorf("%w: %w",p.ErrGrammar,err)}
+ if err!=nil{return ParseResult{},err}
+ root,_,err:=engine.Start(&tokenSource{tree.SourceID(source),tokens,len(input)},"").Run()
+ if errors.Is(err, p.ErrLimit) {
+  return ParseResult{}, &LimitError{Stage: LimitParser, Err: err}
+ }
+ if errors.Is(err,prosaSyntaxFailure){return ParseResult{Diagnostics:[]Diagnostic{syntax}},nil}
+ if err!=nil{return ParseResult{},err}
+{{if .HasAnyof}} unwrapped,err:=prosaUnwrapRoot(root)
+ if err!=nil{return ParseResult{},fmt.Errorf("%w: %v",p.ErrBuild,err)}
+ result.Root=unwrapped
+ return result,nil
+}
+
+func prosaUnwrapRoot(root *Node)(*Node,error){
+ if root==nil{return nil,fmt.Errorf("expected one root")}
+ if root.Info().Kind==tree.KindAmbiguity{
+  if len(root.Children)==0{return nil,fmt.Errorf("expected one root")}
+  alts:=make([]*Node,len(root.Children))
+  for i,child:=range root.Children{
+   if child==nil || child.Info().Kind!="$file" || len(child.Children)!=1{
+    return nil,fmt.Errorf("expected one root")
+   }
+   alts[i]=child.Children[0]
+  }
+  span:=alts[0].Info().Span
+  for _,alt:=range alts[1:]{
+   s:=alt.Info().Span
+   if s.Start<span.Start{span.Start=s.Start}
+   if s.End>span.End{span.End=s.End}
+  }
+  return &Node{envelope:tree.NewEnvelope(tree.KindAmbiguity,span),Children:alts,Fields:map[string][]Value{}},nil
+ }
+ if len(root.Children)!=1{return nil,fmt.Errorf("expected one root")}
+ return root.Children[0],nil
+}
+{{else}} if root==nil || len(root.Children)!=1{return ParseResult{},fmt.Errorf("%w: expected one root",p.ErrBuild)}
+ result.Root=root.Children[0]
+ return result,nil
+}
+{{end}}{{end}}

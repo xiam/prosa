@@ -75,7 +75,8 @@ func checkGo(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := gogen.Generate(program, gogen.Options{Package: "prosa_check", Bindings: b, EntryRule: *entryRule, ChoicePolicy: *choicePolicy, LexicalOnly: *lexicalOnly}); err != nil {
+	warnings, err := gogen.Check(program, gogen.Options{Package: "prosa_check", Bindings: b, EntryRule: *entryRule, ChoicePolicy: *choicePolicy, LexicalOnly: *lexicalOnly})
+	if err != nil {
 		var bindErr *gogen.BindingError
 		if *bindings != "" && errors.As(err, &bindErr) {
 			if bindErr.CheckMessage != "" {
@@ -92,6 +93,9 @@ func checkGo(args []string) error {
 			return fmt.Errorf("%s: %w", *in, err)
 		}
 		return err
+	}
+	for _, warning := range warnings {
+		fmt.Fprintln(os.Stderr, warning)
 	}
 	return nil
 }
