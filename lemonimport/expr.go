@@ -2,6 +2,7 @@ package lemonimport
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -21,6 +22,11 @@ type ExprOpSpec struct {
 	Token    string        // terminal token name (optional FB union handled via cloned ops)
 	Kind     string        // Prosa operator node kind
 	TailAlts [][]RHSSymbol // optional alternatives for postfix tail
+
+	aliasTails         []int                     // alternatives checked against original infix helper actions
+	aliasSuffixAlts    []int                     // alternatives ending in an optional marker and operand
+	postfixHelperTails map[int]postfixHelperTail // original rule and start of each consuming helper tail
+	sharedLead         bool
 }
 
 // ExprSpec describes a generated Prosa `expr` declaration.
@@ -29,6 +35,8 @@ type ExprSpec struct {
 	Owner string
 	Atom  string
 	Ops   []ExprOpSpec
+
+	contextualAtoms map[string]string // fallback source -> atom terminal
 }
 
 type exprArmKind int
@@ -56,6 +64,7 @@ type exprExpandedInfix struct {
 	redLvl     int
 	redAssoc   PrecAssoc
 	tailMid    []RHSSymbol // symbols strictly between leadTok and trailing expr
+	altIndex   int
 	pos        Pos
 }
 
@@ -64,6 +73,13 @@ type exprExpandedPostfix struct {
 	shiftLvl int
 	tailSyms []RHSSymbol
 	pos      Pos
+	helper   string
+	origin   postfixHelperTail
+}
+
+type postfixHelperTail struct {
+	altIndex   int
+	helperRest int // number of helper symbols in the emitted tail after its lead
 }
 
 type exprExpandedPrefix struct {
@@ -71,7 +87,44 @@ type exprExpandedPrefix struct {
 	leadToks   []string    // expanded members when len(prefixSyms)==1
 	redLvl     int
 	redAssoc   PrecAssoc
+	altIndex   int
 	pos        Pos
+}
+
+type exprLeadBucket struct {
+	infixes   []exprExpandedInfix
+	postfixes []exprExpandedPostfix
+	aliases   []exprAliasTail
+}
+
+// A single helper's alternatives already share its original LR reduction
+// checks. A bucket containing ordinary forms or multiple helpers needs proof
+// that the common lead belongs to those forms in every original context.
+func (b *exprLeadBucket) shared() bool {
+	if len(b.infixes)+len(b.postfixes)+len(b.aliases) < 2 {
+		return false
+	}
+	if len(b.infixes) > 0 {
+		return true
+	}
+	if len(b.aliases) > 0 {
+		if len(b.postfixes) > 0 {
+			return true
+		}
+		for _, tail := range b.aliases[1:] {
+			if tail.helper != b.aliases[0].helper {
+				return true
+			}
+		}
+		return false
+	}
+	helper := b.postfixes[0].helper
+	for _, tail := range b.postfixes[1:] {
+		if helper == "" || tail.helper != helper {
+			return true
+		}
+	}
+	return false
 }
 
 type exprCutKey struct {
@@ -318,8 +371,22 @@ func lowerOneLemonExpr(
 
 	// Map each infix/postfix operator token already handled explicitly in expr.
 	exprContToks := map[string]bool{}
+	aliasInfo, err := collectExprAliases(g, p, arms, pl)
+	if err != nil {
+		return LoweredPrecRef{}, nil, err
+	}
+	aliases, aliasLeads, suffixes := aliasInfo.byLead, aliasInfo.leadOrder, aliasInfo.suffixes
+	for _, tok := range aliasLeads {
+		if _, _, ok := pl.tokenPrec(tok); !ok {
+			return LoweredPrecRef{}, nil, newSourceError(aliases[tok][0].pos, "infix operator %s in expr %s has no declared shift precedence", tok, p.Name)
+		}
+		exprContToks[tok] = true
+	}
 
-	for _, arm := range arms {
+	postfixHelpers := map[string]*exprAlias{}
+	var postfixHelperLeads []string
+	postfixHelperArms := map[int]bool{}
+	for altIndex, arm := range arms {
 		pPos := Pos{File: g.Filename, Line: arm.alt.Line, Col: arm.alt.Col}
 		switch arm.kind {
 		case armAtom:
@@ -342,13 +409,15 @@ func lowerOneLemonExpr(
 				leadToks:   lead,
 				redLvl:     arm.redLvl,
 				redAssoc:   arm.redAssoc,
+				altIndex:   altIndex,
 				pos:        pPos,
 			})
 
 		case armInfix:
 			mems, isTerm := expandTerminalMembers(g, arm.opSyms[0])
 			if !isTerm {
-				return LoweredPrecRef{}, nil, newSourceError(arm.opSyms[0].Pos, "nonterminal infix operator %s in expr %s is outside admitted lowering", arm.opSyms[0].Name, p.Name)
+				// Nonterminal operator helpers were validated separately.
+				continue
 			}
 			if arm.redLvl == 0 {
 				return LoweredPrecRef{}, nil, newSourceError(pPos, "infix rule in expr %s has no declared reduction precedence", p.Name)
@@ -367,6 +436,7 @@ func lowerOneLemonExpr(
 					redLvl:     arm.redLvl,
 					redAssoc:   arm.redAssoc,
 					tailMid:    tailMid,
+					altIndex:   altIndex,
 					pos:        pPos,
 				})
 			}
@@ -374,7 +444,19 @@ func lowerOneLemonExpr(
 		case armPostfix:
 			mems, isTerm := expandTerminalMembers(g, arm.opSyms[0])
 			if !isTerm {
-				return LoweredPrecRef{}, nil, newSourceError(arm.opSyms[0].Pos, "nonterminal postfix operator %s in expr %s is outside admitted lowering", arm.opSyms[0].Name, p.Name)
+				ops, err := expandPostfixHelper(g, pl, p.Name, arm, altIndex)
+				if err != nil {
+					return LoweredPrecRef{}, nil, err
+				}
+				op := arm.opSyms[0]
+				postfixHelpers[op.Name] = &exprAlias{name: op.Name, pos: op.Pos}
+				postfixHelperArms[altIndex] = true
+				for _, pf := range ops {
+					exprContToks[pf.leadTok] = true
+					postfixHelperLeads = append(postfixHelperLeads, pf.leadTok)
+				}
+				postfixes = append(postfixes, ops...)
+				continue
 			}
 			tailSyms := arm.opSyms[1:]
 			for _, tok := range uniqueTokensInOrder(mems) {
@@ -387,11 +469,14 @@ func lowerOneLemonExpr(
 					leadTok:  tok,
 					shiftLvl: sLvl,
 					tailSyms: tailSyms,
+					origin:   postfixHelperTail{altIndex: altIndex},
 					pos:      pPos,
 				})
 			}
 		}
 	}
+
+	postfixHelperLeads = uniqueTokensInOrder(postfixHelperLeads)
 
 	// Collect tokens allowed in FOLLOW(p) across the LALR(1) automaton so we
 	// know whether %nonassoc guards or %fallback expansions are sound.
@@ -401,18 +486,20 @@ func lowerOneLemonExpr(
 		if lr == nil {
 			continue
 		}
-		if err := validateExprAutomatonSoundness(p.Name, lr, exprContToks, followExprToks, altPos); err != nil {
+		if err := validateExprAutomatonSoundness(p.Name, lr, exprContToks, suffixes, followExprToks); err != nil {
 			return LoweredPrecRef{}, nil, err
 		}
 	}
 
-	// Check uniform %fallback expansions affecting expr atom or continue operators.
-	extraContFB, extraAtomFB, err := collectUniformExprFallbacks(g, p.Name, roots, lrByRoot, exprContToks, altPos)
+	// Collect %fallback expansions for expression atoms and operators.
+	fallbacks, err := collectUniformExprFallbacks(g, p.Name, roots, lrByRoot, exprContToks, altPos)
 	if err != nil {
 		return LoweredPrecRef{}, nil, err
 	}
 
-	// Rewrite terminals inside atomAlts when uniform %fallback adds tokens.
+	extraContFB, extraAtomFB := fallbacks.operators, fallbacks.atoms
+
+	// Add fallback tokens to the shared atom before proving contextual entry guards.
 	if len(extraAtomFB) > 0 {
 		for i := range atomAlts {
 			for j := range atomAlts[i].Symbols {
@@ -447,81 +534,196 @@ func lowerOneLemonExpr(
 	for _, pf := range postfixes {
 		tierOps[pf.shiftLvl] = append(tierOps[pf.shiftLvl], pf.leadTok)
 	}
+	for _, tok := range aliasLeads {
+		lvl, _, _ := pl.tokenPrec(tok)
+		tierOps[lvl] = append(tierOps[lvl], tok)
+	}
 	for lvl, toks := range tierOps {
 		u := uniqueTokensInOrder(toks)
 		sort.Strings(u)
 		tierOps[lvl] = u
 	}
 
-	// Ensure no lead token collides across incompatible infix/postfix roles.
-	// Allow multiple postfix/split-infix arms on the same leadTok only when none
-	// has empty tail and we verify distinctness cleanly.
-	type leadBucket struct {
-		infixes   []exprExpandedInfix
-		postfixes []exprExpandedPostfix
-	}
-	byLead := map[string]*leadBucket{}
+	byLead := map[string]*exprLeadBucket{}
 	var leadOrder []string
-	for _, inf := range infixes {
-		if byLead[inf.leadTok] == nil {
-			byLead[inf.leadTok] = &leadBucket{}
-			leadOrder = append(leadOrder, inf.leadTok)
+	bucket := func(lead string) *exprLeadBucket {
+		if byLead[lead] == nil {
+			byLead[lead] = &exprLeadBucket{}
+			leadOrder = append(leadOrder, lead)
 		}
-		byLead[inf.leadTok].infixes = append(byLead[inf.leadTok].infixes, inf)
+		return byLead[lead]
+	}
+	for _, inf := range infixes {
+		b := bucket(inf.leadTok)
+		b.infixes = append(b.infixes, inf)
 	}
 	for _, pf := range postfixes {
-		if byLead[pf.leadTok] == nil {
-			byLead[pf.leadTok] = &leadBucket{}
-			leadOrder = append(leadOrder, pf.leadTok)
+		b := bucket(pf.leadTok)
+		b.postfixes = append(b.postfixes, pf)
+		if pf.helper != "" && len(extraContFB[pf.leadTok]) != 0 {
+			return LoweredPrecRef{}, nil, newSourceError(pf.pos, "nonterminal postfix operator lead %s cannot receive %%fallback in expr %s", pf.leadTok, p.Name)
 		}
-		byLead[pf.leadTok].postfixes = append(byLead[pf.leadTok].postfixes, pf)
 	}
+	for _, tok := range aliasLeads {
+		if len(extraContFB[tok]) != 0 {
+			return LoweredPrecRef{}, nil, newSourceError(aliases[tok][0].pos, "nonterminal infix operator lead %s cannot receive %%fallback in expr %s", tok, p.Name)
+		}
+		bucket(tok).aliases = aliases[tok]
+	}
+	sharedLeads := map[string]sharedExprLead{}
+	sharedOrdinaryRules := map[int]bool{}
+	operatorHelpers := map[string]bool{}
 	for _, tok := range leadOrder {
 		b := byLead[tok]
-		if len(b.infixes) > 1 || len(b.postfixes) > 1 || (len(b.infixes) > 0 && len(b.postfixes) > 0) {
-			// Check whether merging into multiple TailAlts is unambiguous: all must
-			// have non-empty tails with distinct leading symbols (never mixing
-			// simple `expr OP expr` with `expr OP`).
-			for _, pf := range b.postfixes {
-				if len(pf.tailSyms) == 0 {
-					return LoweredPrecRef{}, nil, newSourceError(pf.pos, "operator token %s mixes bare postfix with tailed rules in expr %s", tok, p.Name)
+		for _, tail := range b.aliases {
+			operatorHelpers[tail.helper] = true
+		}
+		for _, tail := range b.postfixes {
+			if tail.helper != "" {
+				operatorHelpers[tail.helper] = true
+			}
+		}
+		if b.shared() {
+			lead := newSharedExprLead(b)
+			if _, fallback := g.FallbackMap[tok]; fallback && len(lead.helpers) > 0 {
+				return LoweredPrecRef{}, nil, newSourceError(lead.pos, "shared operator lead %s with a helper in expr %s cannot participate in %%fallback", tok, p.Name)
+			}
+			sharedLeads[tok] = lead
+			for index := range lead.ordinary {
+				sharedOrdinaryRules[index] = true
+			}
+		}
+	}
+	// Every shared ordinary rule is checked for each reaching root before
+	// the expression-wide priority checks can rely on its guarded reductions.
+	var provedReduction func(lrRule) bool
+	if len(sharedLeads) > 0 {
+		provedReduction = func(r lrRule) bool { return sharedOrdinaryRules[r.altIdx] }
+	}
+	for _, root := range roots {
+		lr := lrByRoot[root]
+		if lr == nil || len(lr.ruleIndex[p.Name]) == 0 {
+			continue
+		}
+		for _, tok := range leadOrder {
+			if lead, shared := sharedLeads[tok]; shared {
+				if err := validateSharedExprLead(p.Name, tok, extraContFB[tok], lead, exprContToks, operatorHelpers, lr); err != nil {
+					return LoweredPrecRef{}, nil, err
 				}
 			}
-			// Check simple case where two arms share lead token; require distinct leading tokens.
-			seenTailHead := map[string]bool{}
-			for _, inf := range b.infixes {
-				if len(inf.tailMid) == 0 {
-					return LoweredPrecRef{}, nil, newSourceError(inf.pos, "ambiguous duplicate infix operator %s in expr %s", tok, p.Name)
-				}
-				hd := inf.tailMid[0].Name
-				if len(inf.tailMid[0].Members) > 0 {
-					hd = strings.Join(inf.tailMid[0].Members, "|")
-				}
-				if seenTailHead[hd] {
-					return LoweredPrecRef{}, nil, newSourceError(inf.pos, "ambiguous multi-token tail head %s after %s in expr %s", hd, tok, p.Name)
-				}
-				seenTailHead[hd] = true
+		}
+		for _, tok := range leadOrder {
+			lead, shared := sharedLeads[tok]
+			if !shared {
+				continue
 			}
-			for _, pf := range b.postfixes {
-				hd := pf.tailSyms[0].Name
-				if len(pf.tailSyms[0].Members) > 0 {
-					hd = strings.Join(pf.tailSyms[0].Members, "|")
-				}
-				if seenTailHead[hd] {
-					return LoweredPrecRef{}, nil, newSourceError(pf.pos, "ambiguous multi-token tail head %s after %s in expr %s", hd, tok, p.Name)
-				}
-				seenTailHead[hd] = true
+			if !hasOperatorPriority(p.Name, []string{tok}, lr, func(r lrRule, dot int) bool {
+				return lead.ownsPrefix(p.Name, r, dot, nil)
+			}, provedReduction) {
+				return LoweredPrecRef{}, nil, newSourceError(lead.pos, "cannot prove priority of shared operator lead %s in expr %s for root %s", tok, p.Name, lr.root)
 			}
+		}
+		if len(postfixHelperLeads) > 0 {
+			if err := validatePostfixHelpers(p.Name, postfixHelperArms, postfixHelpers, postfixHelperLeads, sharedLeads, provedReduction, lr); err != nil {
+				return LoweredPrecRef{}, nil, err
+			}
+		}
+	}
+	if err := validateExprAliases(p.Name, aliasInfo, roots, lrByRoot, provedReduction); err != nil {
+		return LoweredPrecRef{}, nil, err
+	}
+
+	// Track split cutoffs before deciding which prefixes can stay native.
+	maxCutLvl := 0
+	hasHelperTail := len(postfixHelperLeads) != 0
+	for _, tok := range aliasLeads {
+		for _, tail := range aliases[tok] {
+			hasHelperTail = hasHelperTail || tail.required
+			if tail.firstLevel > 0 {
+				if err := checkMarkerCut(tail.suffix.Name, tail.firstLevel, infixes, postfixes, aliasLeads, pl, tail.pos); err != nil {
+					return LoweredPrecRef{}, nil, err
+				}
+			}
+			maxCutLvl = max(maxCutLvl, tail.cut.lvl)
 		}
 	}
 
-	// Track which operators trigger split cutoffs `(redLvl, redAssoc)` and compute maxCutLvl.
-	maxCutLvl := 0
+	infixEndGuards := map[int][]string{}
 	for _, inf := range infixes {
-		isSimpleSame := len(inf.tailMid) == 0 && inf.shiftLvl == inf.redLvl && inf.shiftAssoc == inf.redAssoc && len(byLead[inf.leadTok].postfixes) == 0 && len(byLead[inf.leadTok].infixes) == 1
-		if !isSimpleSame {
-			if inf.redLvl > maxCutLvl {
-				maxCutLvl = inf.redLvl
+		if inf.redAssoc != PrecNonAssoc {
+			continue
+		}
+		if _, checked := infixEndGuards[inf.altIndex]; checked {
+			continue
+		}
+		guard := tierOps[inf.redLvl]
+		if len(sharedLeads) > 0 {
+			var err error
+			guard, err = sharedNonassocEndGuard(p.Name, inf.altIndex, inf.pos, guard, roots, lrByRoot)
+			if err != nil {
+				return LoweredPrecRef{}, nil, err
+			}
+		}
+		infixEndGuards[inf.altIndex] = guard
+	}
+
+	canBeNativeInfix := func(inf exprExpandedInfix) bool {
+		b := byLead[inf.leadTok]
+		if len(b.infixes) != 1 || len(b.postfixes) != 0 || len(b.aliases) != 0 ||
+			len(inf.tailMid) != 0 || inf.shiftLvl != inf.redLvl || inf.shiftAssoc != inf.redAssoc {
+			return false
+		}
+		return inf.redAssoc != PrecNonAssoc || (!hasHelperTail &&
+			len(infixEndGuards[inf.altIndex]) == len(tierOps[inf.redLvl]))
+	}
+	// LeafKit only checks and clears its nonassociative bar on a native
+	// infix. A same-tier postfix can bypass that check. A weaker postfix
+	// can keep the bar active if it has no final operand or that operand's
+	// cutoff excludes the tier. Check all emitted continuations, including
+	// unshared ones. Making an infix local in another tier does not change
+	// this result: a native candidate's shift and reduction levels agree.
+	postfixNeedsLocalGuard := func(level int) bool {
+		if len(sharedLeads) == 0 {
+			return false
+		}
+		for _, tok := range leadOrder {
+			if pl.level[tok] > level {
+				continue
+			}
+			bucket := byLead[tok]
+			if len(bucket.infixes) == 1 && canBeNativeInfix(bucket.infixes[0]) {
+				continue
+			}
+			if pl.level[tok] == level || len(bucket.postfixes) > 0 {
+				return true
+			}
+			for _, branch := range bucket.infixes {
+				if branch.redLvl >= level {
+					return true
+				}
+			}
+			for _, branch := range bucket.aliases {
+				if branch.cut.lvl >= level {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	isNativeInfix := func(inf exprExpandedInfix) bool {
+		return canBeNativeInfix(inf) && (inf.redAssoc != PrecNonAssoc || !postfixNeedsLocalGuard(inf.redLvl))
+	}
+	for _, inf := range infixes {
+		if isNativeInfix(inf) {
+			continue
+		}
+		maxCutLvl = max(maxCutLvl, inf.redLvl)
+		for _, token := range infixEndGuards[inf.altIndex] {
+			if (hasHelperTail || len(sharedLeads) > 0) && len(extraContFB[token]) > 0 {
+				return LoweredPrecRef{}, nil, newSourceError(inf.pos, "cannot preserve fallback to nonassociative operator %s across postfix tails", token)
+			}
+			if followExprToks[token] {
+				return LoweredPrecRef{}, nil, newSourceError(inf.pos, "%%nonassoc split operator in expr %s conflicts with FOLLOW token %s", p.Name, token)
 			}
 		}
 	}
@@ -564,13 +766,7 @@ func lowerOneLemonExpr(
 
 	hasAnyContinueOpAtCut := func(lvl int, assoc PrecAssoc) bool {
 		for _, tok := range leadOrder {
-			b := byLead[tok]
-			sLvl := 0
-			if len(b.infixes) > 0 {
-				sLvl = b.infixes[0].shiftLvl
-			} else if len(b.postfixes) > 0 {
-				sLvl = b.postfixes[0].shiftLvl
-			}
+			sLvl, _, _ := pl.tokenPrec(tok)
 			if allowsShiftAtCut(sLvl, lvl, assoc) {
 				return true
 			}
@@ -582,7 +778,7 @@ func lowerOneLemonExpr(
 		if lvl == 0 {
 			return p.Name
 		}
-		if !hasAnyContinueOpAtCut(lvl, assoc) {
+		if len(nativePrefixes) == 0 && !hasAnyContinueOpAtCut(lvl, assoc) {
 			return atomName
 		}
 		key := exprCutKey{lvl: lvl, assoc: assoc}
@@ -604,12 +800,22 @@ func lowerOneLemonExpr(
 		syms = append(syms, ap.prefixSyms...)
 		syms = append(syms, RHSSymbol{Name: target, Pos: ap.pos})
 		var endGuard []string
-		if ap.redAssoc == PrecNonAssoc && len(tierOps[ap.redLvl]) > 0 {
-			for _, t := range tierOps[ap.redLvl] {
+		if ap.redAssoc == PrecNonAssoc {
+			endGuard = tierOps[ap.redLvl]
+			if len(sharedLeads) > 0 {
+				var err error
+				endGuard, err = sharedNonassocEndGuard(p.Name, ap.altIndex, ap.pos, endGuard, roots, lrByRoot)
+				if err != nil {
+					return LoweredPrecRef{}, nil, err
+				}
+			}
+			for _, t := range endGuard {
+				if len(sharedLeads) > 0 && len(extraContFB[t]) > 0 {
+					return LoweredPrecRef{}, nil, newSourceError(ap.pos, "cannot preserve fallback to nonassociative operator %s after a prefix in expr %s", t, p.Name)
+				}
 				if followExprToks[t] {
 					return LoweredPrecRef{}, nil, newSourceError(ap.pos, "%%nonassoc prefix operator in expr %s conflicts with FOLLOW token %s", p.Name, t)
 				}
-				endGuard = append(endGuard, t)
 			}
 		}
 		finalAtomAlts = append(finalAtomAlts, Alternative{
@@ -645,25 +851,17 @@ func lowerOneLemonExpr(
 
 		// 2. Infix / Postfix grouped by leadTok
 		for _, tok := range leadOrder {
-			b := byLead[tok]
-			sLvl := 0
-			if len(b.infixes) > 0 {
-				sLvl = b.infixes[0].shiftLvl
-			} else if len(b.postfixes) > 0 {
-				sLvl = b.postfixes[0].shiftLvl
-			}
+			sLvl, _, _ := pl.tokenPrec(tok)
 			if !allowsShiftAtCut(sLvl, cutLvl, cutAssoc) {
 				continue
 			}
+			b := byLead[tok]
 
 			// Emit this operator (and any uniform %fallback clones for this lead token).
 			matchToks := append([]string{tok}, extraContFB[tok]...)
 			matchToks = uniqueTokensInOrder(matchToks)
 
-			isSimpleSingleInfix := len(b.infixes) == 1 && len(b.postfixes) == 0 && len(b.infixes[0].tailMid) == 0 &&
-				b.infixes[0].shiftLvl == b.infixes[0].redLvl && b.infixes[0].shiftAssoc == b.infixes[0].redAssoc
-
-			if isSimpleSingleInfix {
+			if len(b.infixes) == 1 && isNativeInfix(b.infixes[0]) {
 				inf := b.infixes[0]
 				for _, mTok := range matchToks {
 					ops = append(ops, ExprOpSpec{
@@ -680,35 +878,61 @@ func lowerOneLemonExpr(
 
 			// Build postfix tail alternatives.
 			var tails [][]RHSSymbol
+			var aliasTails, suffixAlts []int
+			helperTails := map[int]postfixHelperTail{}
 			for _, inf := range b.infixes {
 				target := ensureCutTarget(inf.redLvl, inf.redAssoc)
 				seq := make([]RHSSymbol, 0, len(inf.tailMid)+2)
 				seq = append(seq, inf.tailMid...)
 				rhsSym := RHSSymbol{Name: target, Pos: inf.pos}
 				seq = append(seq, rhsSym)
-				if inf.redAssoc == PrecNonAssoc && len(tierOps[inf.redLvl]) > 0 {
-					for _, st := range tierOps[inf.redLvl] {
-						if followExprToks[st] {
-							return nil, newSourceError(inf.pos, "%%nonassoc split operator in expr %s conflicts with FOLLOW token %s", p.Name, st)
-						}
-					}
-					seq = append(seq, RHSSymbol{GuardNot: append([]string(nil), tierOps[inf.redLvl]...)})
+				if guard := infixEndGuards[inf.altIndex]; len(guard) > 0 {
+					seq = append(seq, RHSSymbol{GuardNot: slices.Clone(guard)})
 				}
 				tails = append(tails, seq)
 			}
 			for _, pf := range b.postfixes {
-				if len(pf.tailSyms) > 0 {
-					tails = append(tails, pf.tailSyms)
+				if pf.helper != "" {
+					helperTails[len(tails)] = pf.origin
 				}
+				tails = append(tails, slices.Clone(pf.tailSyms))
 			}
+			for _, tail := range b.aliases {
+				operand := RHSSymbol{Name: ensureCutTarget(tail.cut.lvl, tail.cut.assoc), Pos: tail.pos}
+				var seq []RHSSymbol
+				if tail.second.Name != "" || len(tail.second.Members) > 0 {
+					seq = append(seq, tail.second)
+				}
+				first := operand
+				if tail.required {
+					first.Name = ensureCutTarget(tail.firstLevel, PrecLeft)
+				}
+				seq = append(seq, first)
+				if tail.suffix.Name != "" {
+					if !tail.required {
+						suffixAlts = append(suffixAlts, len(tails))
+					}
+					seq = append(seq, tail.suffix, operand)
+				}
+				aliasTails = append(aliasTails, len(tails))
+				tails = append(tails, seq)
+			}
+			if len(tails) == 1 && len(tails[0]) == 0 {
+				tails = nil
+			}
+			_, shared := sharedLeads[tok]
 
 			for _, mTok := range matchToks {
 				ops = append(ops, ExprOpSpec{
-					Form:     "postfix",
-					Power:    sLvl * 10,
-					Token:    mTok,
-					Kind:     opKindName(exprName, "Postfix", opIdx),
-					TailAlts: tails,
+					Form:               "postfix",
+					Power:              sLvl * 10,
+					Token:              mTok,
+					Kind:               opKindName(exprName, "Postfix", opIdx),
+					TailAlts:           tails,
+					postfixHelperTails: helperTails,
+					aliasTails:         aliasTails,
+					aliasSuffixAlts:    suffixAlts,
+					sharedLead:         shared || len(aliasTails) > 1,
 				})
 				opIdx++
 			}
@@ -721,10 +945,11 @@ func lowerOneLemonExpr(
 		return LoweredPrecRef{}, nil, err
 	}
 	specs[p.Name] = ExprSpec{
-		Name:  p.Name,
-		Owner: p.Name,
-		Atom:  atomName,
-		Ops:   rootOps,
+		Name:            p.Name,
+		Owner:           p.Name,
+		Atom:            atomName,
+		Ops:             rootOps,
+		contextualAtoms: fallbacks.contextualAtoms,
 	}
 	exprCores = append(exprCores, p.Name)
 	p.Alternatives = []Alternative{{Symbols: []RHSSymbol{{Name: atomName, Pos: altPos}}, Line: p.Line, Col: p.Col}}
@@ -758,10 +983,164 @@ func lowerOneLemonExpr(
 	}, specs, nil
 }
 
+func expandPostfixHelper(g *Grammar, pl precLookup, expr string, arm classifiedExprArm, altIndex int) ([]exprExpandedPostfix, error) {
+	op := arm.opSyms[0]
+	if arm.alt.Prec == "" || arm.redLvl == 0 {
+		return nil, newSourceError(op.Pos, "nonterminal postfix operator %s in %s requires explicit rule precedence", op.Name, expr)
+	}
+	if len(arm.opSyms) == 1 {
+		return nil, newSourceError(op.Pos, "nonterminal postfix operator %s in %s requires a consuming tail", op.Name, expr)
+	}
+	var expanded []exprExpandedPostfix
+	for _, alt := range g.ByName[op.Name].Alternatives {
+		pos := Pos{File: g.Filename, Line: alt.Line, Col: alt.Col}
+		if len(alt.Symbols) < 1 || len(alt.Symbols) > 2 || alt.Prec != "" {
+			return nil, newSourceError(pos, "nonterminal postfix operator %s requires one- or two-terminal helper alternatives without precedence annotations", op.Name)
+		}
+		leads, terminal := expandTerminalMembers(g, alt.Symbols[0])
+		if !terminal {
+			return nil, newSourceError(alt.Symbols[0].Pos, "nonterminal postfix operator %s requires terminal helper symbols", op.Name)
+		}
+		rest := alt.Symbols[1:]
+		if len(rest) > 0 {
+			if _, terminal := expandTerminalMembers(g, rest[0]); !terminal {
+				return nil, newSourceError(rest[0].Pos, "nonterminal postfix operator %s requires terminal helper symbols", op.Name)
+			}
+		}
+		tail := append(slices.Clone(rest), arm.opSyms[1:]...)
+		for _, lead := range uniqueTokensInOrder(leads) {
+			level, _, ok := pl.tokenPrec(lead)
+			if !ok {
+				return nil, newSourceError(pos, "nonterminal postfix operator lead %s in %s has no declared shift precedence", lead, expr)
+			}
+			expanded = append(expanded, exprExpandedPostfix{
+				leadTok: lead, shiftLvl: level, tailSyms: tail, pos: op.Pos, helper: op.Name,
+				origin: postfixHelperTail{altIndex: altIndex, helperRest: len(rest)},
+			})
+		}
+	}
+	return expanded, nil
+}
+
+func validatePostfixHelpers(expr string, arms map[int]bool, helpers map[string]*exprAlias, leads []string, shared map[string]sharedExprLead, provedReduction func(lrRule) bool, lr *lrModel) error {
+	for _, rule := range lr.rules {
+		for dot, sid := range rule.rhs {
+			sym := lr.syms[sid]
+			if sym.kind == lrSymNT && helpers[sym.name] != nil && (rule.lhs != expr || dot != 1 || !arms[rule.altIdx]) {
+				return newSourceError(rule.rhsPos[dot], "nonterminal postfix operator %s also occurs outside its expression operator position for root %s", sym.name, lr.root)
+			}
+		}
+		if rule.lhs != expr || !arms[rule.altIdx] {
+			continue
+		}
+		consumes := false
+		for _, sid := range rule.rhs[2:] {
+			sym := lr.syms[sid]
+			consumes = consumes || sym.kind != lrSymNT || !lr.nullable[sym.ntID]
+		}
+		if !consumes {
+			return newSourceError(rule.rhsPos[1], "nonterminal postfix operator %s in %s requires a consuming tail", lr.syms[rule.rhs[1]].name, expr)
+		}
+	}
+	for state, items := range lr.states {
+		for _, item := range items {
+			rule := lr.rules[item.rule]
+			if rule.lhs != expr || !arms[rule.altIdx] {
+				continue
+			}
+			switch item.dot {
+			case 1:
+				if err := validatePostfixHelperEntry(expr, state, rule, shared, lr); err != nil {
+					return err
+				}
+			case len(rule.rhs):
+				for token := 0; token <= lr.termEOF; token++ {
+					if lr.reductionBlocked(state, rule, token) {
+						return newSourceError(rule.lhsPos, "Lemon postfix rule for %s cannot preserve its reduction on %s for root %s", expr, lr.termName(token), lr.root)
+					}
+				}
+			}
+		}
+	}
+	// A lead must reach the helper after any precedence reductions. An
+	// enclosing caller cannot shift where an atom's reduction is needed.
+	for _, lead := range leads {
+		if _, alreadyChecked := shared[lead]; alreadyChecked {
+			continue
+		}
+		if !hasAliasPriority(expr, []string{lead}, helpers, provedReduction, lr) {
+			first := lr.rules[lr.ruleIndex[expr][0]]
+			return newSourceError(first.lhsPos, "cannot prove postfix operator priority in expr %s for root %s", expr, lr.root)
+		}
+	}
+	return nil
+}
+
+func validatePostfixHelperEntry(expr string, state int, enclosing lrRule, shared map[string]sharedExprLead, lr *lrModel) error {
+	helperID := enclosing.rhs[1]
+	helper := lr.syms[helperID].name
+	afterHelper := lr.transitions[state][helperID]
+	for _, rid := range lr.ruleIndex[helper] {
+		rule := lr.rules[rid]
+		path := state
+		for i, sid := range rule.rhs {
+			next, ok := lr.transitions[path][sid]
+			if !ok {
+				return newSourceError(rule.rhsPos[i], "missing Lemon transition for postfix operator %s for root %s", helper, lr.root)
+			}
+			shift := lrAction{kind: actShift, nextState: next}
+			for t, act := range lr.effective[path][:lr.termEOF] {
+				declared := slices.Contains(lr.syms[sid].members, t)
+				if declared == act.equal(shift) {
+					if !declared {
+						continue
+					}
+					// A shared first token was checked against every
+					// advancing operator item in validateSharedExprLead.
+					if _, proved := shared[lr.terms[t]]; i == 0 && proved {
+						continue
+					}
+					for _, item := range lr.states[next] {
+						competing := lr.rules[item.rule]
+						if item.dot == 0 || competing.lhs == helper {
+							continue
+						}
+						if i == 0 || slices.ContainsFunc(lr.syms[rule.rhs[0]].members, func(member int) bool {
+							return !shared[lr.terms[member]].ownsPrefix(expr, competing, item.dot-1, rule.rhs[:i])
+						}) {
+							return newSourceError(competing.rhsPos[item.dot-1], "postfix operator %s shares a shift on %s with %s for root %s", helper, lr.terms[t], competing.lhs, lr.root)
+						}
+					}
+					continue
+				}
+				if i == 0 && declared && act.kind == actReduce {
+					reduced := lr.rules[act.ruleID]
+					level := lr.termPrecLevel[t]
+					if reduced.lhs == expr && len(reduced.rhs) >= 2 && (reduced.precLevel > level ||
+						(reduced.precLevel == level && lr.termPrecAssoc[t] == PrecLeft)) {
+						continue
+					}
+				}
+				return newSourceError(rule.rhsPos[i], "postfix operator %s has a conflicting shift or %%fallback on %s for root %s", helper, lr.terms[t], lr.root)
+			}
+			path = next
+		}
+		for token := 0; token <= lr.termEOF; token++ {
+			if lr.reductionBlocked(path, rule, token) {
+				return newSourceError(rule.lhsPos, "Lemon postfix operator %s cannot preserve its helper reduction on %s for root %s", helper, lr.termName(token), lr.root)
+			}
+		}
+		if !lr.reductionGotos[path][rid][afterHelper] {
+			return newSourceError(rule.lhsPos, "missing Lemon reduction goto for postfix operator %s for root %s", helper, lr.root)
+		}
+	}
+	return nil
+}
+
 // validateExprAutomatonSoundness verifies that the LALR(1) automaton around expr
 // has no external S/R or R/R interference entering or exiting expr that Pratt
 // lowering cannot represent, and populates followExprToks.
-func validateExprAutomatonSoundness(exprName string, lr *lrModel, exprContToks map[string]bool, followExprToks map[string]bool, exprPos Pos) error {
+func validateExprAutomatonSoundness(exprName string, lr *lrModel, exprContToks, suffixes, followExprToks map[string]bool) error {
 	for st, items := range lr.states {
 		for _, it := range items {
 			r := lr.rules[it.rule]
@@ -799,7 +1178,7 @@ func validateExprAutomatonSoundness(exprName string, lr *lrModel, exprContToks m
 					tName := lr.termName(t)
 					// Only inspect FOLLOW tokens that are NOT internal expr operators
 					// (internal operators resolve inside p.Expr).
-					if t != lr.termEOF && exprContToks[tName] {
+					if t != lr.termEOF && (exprContToks[tName] || suffixes[tName]) {
 						continue
 					}
 					if t != lr.termEOF {
@@ -814,13 +1193,18 @@ func validateExprAutomatonSoundness(exprName string, lr *lrModel, exprContToks m
 			}
 		}
 	}
-	_ = exprPos
 	return nil
 }
 
+type exprFallbacks struct {
+	operators, atoms map[string][]string
+	contextualAtoms  map[string]string
+}
+
 // collectUniformExprFallbacks inspects %fallback chains on expr automaton states
-// and returns (extraContFB[targetOpTok] -> []srcs, extraAtomFB[targetAtomTok] -> []srcs)
-// or fails closed when a fallback behaves non-uniformly across expr states.
+// and collects expansions for operator and atom terminals. Operator fallback
+// must be uniform. The ordinary lowering pass must prove that each non-uniform
+// atom fallback has a guardable entrance into the shared expression.
 func collectUniformExprFallbacks(
 	g *Grammar,
 	exprName string,
@@ -828,11 +1212,14 @@ func collectUniformExprFallbacks(
 	lrByRoot map[string]*lrModel,
 	exprContToks map[string]bool,
 	exprPos Pos,
-) (map[string][]string, map[string][]string, error) {
-	extraContFB := map[string][]string{}
-	extraAtomFB := map[string][]string{}
+) (exprFallbacks, error) {
+	result := exprFallbacks{
+		operators:       map[string][]string{},
+		atoms:           map[string][]string{},
+		contextualAtoms: map[string]string{},
+	}
 	if len(g.FallbackMap) == 0 {
-		return extraContFB, extraAtomFB, nil
+		return result, nil
 	}
 
 	srcs := make([]string, 0, len(g.FallbackMap))
@@ -846,34 +1233,29 @@ func collectUniformExprFallbacks(
 		var atomTarget string
 
 		fbTargetName := func(lr *lrModel, st, srcID int) string {
-			if _, ok := lr.explicitTable[st][srcID]; ok {
-				return ""
-			}
-			for cur := srcID; cur != lr.termEOF; {
-				fb := lr.fallbackNext[cur]
-				if fb < 0 {
-					break
-				}
-				cur = fb
-				if act, ok := lr.explicitTable[st][cur]; ok && act.kind == actShift {
-					return lr.terms[cur]
-				}
+			action, hit := lr.actionAt(st, srcID)
+			if action.kind == actShift && hit >= 0 && hit != srcID {
+				return lr.termName(hit)
 			}
 			return ""
 		}
 
-		collectStates := func(lr *lrModel) (map[int]bool, map[int]bool) {
-			entryStates := map[int]bool{}
-			contStates := map[int]bool{}
+		collectStates := func(lr *lrModel) (entryStates, contStates []int) {
 			for st, items := range lr.states {
+				entry, continuation := false, false
 				for _, it := range items {
 					r := lr.rules[it.rule]
-					if r.lhs == exprName && it.dot == 0 {
-						entryStates[st] = true
+					if r.lhs != exprName {
+						continue
 					}
-					if r.lhs == exprName && it.dot == 1 && len(r.rhs) >= 2 && lr.syms[r.rhs[0]].name == exprName {
-						contStates[st] = true
-					}
+					entry = entry || it.dot == 0
+					continuation = continuation || it.dot == 1 && len(r.rhs) >= 2 && lr.syms[r.rhs[0]].name == exprName
+				}
+				if entry {
+					entryStates = append(entryStates, st)
+				}
+				if continuation {
+					contStates = append(contStates, st)
 				}
 			}
 			return entryStates, contStates
@@ -891,37 +1273,26 @@ func collectUniformExprFallbacks(
 			}
 			entryStates, contStates := collectStates(lr)
 
-			for st := range contStates {
-				if _, explicit := lr.explicitTable[st][srcID]; explicit {
+			for _, st := range contStates {
+				target := fbTargetName(lr, st, srcID)
+				if target == "" {
 					continue
 				}
-				if lr.effective[st][srcID].kind == actShift {
-					tgtTok := fbTargetName(lr, st, srcID)
-					if tgtTok == "" || !exprContToks[tgtTok] {
-						return nil, nil, newSourceError(exprPos, "context-sensitive %%fallback on %s across expr %s operator states is outside admitted lowering", src, exprName)
-					}
-					if contShiftTarget == "" {
-						contShiftTarget = tgtTok
-					} else if contShiftTarget != tgtTok {
-						return nil, nil, newSourceError(exprPos, "context-sensitive %%fallback on %s across expr %s operator states is outside admitted lowering", src, exprName)
-					}
+				if !exprContToks[target] || (contShiftTarget != "" && contShiftTarget != target) {
+					return exprFallbacks{}, newSourceError(exprPos, "context-sensitive %%fallback on %s across expr %s operator states is outside admitted lowering", src, exprName)
 				}
+				contShiftTarget = target
 			}
 
-			for st := range entryStates {
-				if _, explicit := lr.explicitTable[st][srcID]; explicit {
+			for _, st := range entryStates {
+				target := fbTargetName(lr, st, srcID)
+				if target == "" {
 					continue
 				}
-				if lr.effective[st][srcID].kind == actShift {
-					tgtTok := fbTargetName(lr, st, srcID)
-					if tgtTok != "" && tgtTok != src {
-						if atomTarget == "" {
-							atomTarget = tgtTok
-						} else if atomTarget != tgtTok {
-							return nil, nil, newSourceError(exprPos, "context-sensitive %%fallback on %s across atom states of expr %s is outside admitted lowering", src, exprName)
-						}
-					}
+				if atomTarget != "" && atomTarget != target {
+					return exprFallbacks{}, newSourceError(exprPos, "context-sensitive %%fallback on %s in atom states of expr %s reaches both %s and %s under selected root %s", src, exprName, atomTarget, target, root)
 				}
+				atomTarget = target
 			}
 		}
 
@@ -939,11 +1310,11 @@ func collectUniformExprFallbacks(
 
 			if contShiftTarget != "" && !exprContToks[src] {
 				if tgtID, ok := lr.termIndex[contShiftTarget]; ok {
-					for st := range contStates {
+					for _, st := range contStates {
 						if lr.effective[st][tgtID].kind == actShift {
 							act := lr.effective[st][srcID]
 							if act.kind != actShift || act.nextState != lr.effective[st][tgtID].nextState {
-								return nil, nil, newSourceError(exprPos, "context-sensitive %%fallback on %s is blocked in some expr %s states", src, exprName)
+								return exprFallbacks{}, newSourceError(exprPos, "context-sensitive %%fallback on %s is blocked in some expr %s states", src, exprName)
 							}
 						}
 					}
@@ -951,25 +1322,10 @@ func collectUniformExprFallbacks(
 			}
 			if atomTarget != "" {
 				if tgtID, ok := lr.termIndex[atomTarget]; ok {
-					for st := range entryStates {
-						for symID, nSt := range lr.transitions[st] {
-							sym := lr.syms[symID]
-							if sym.kind == lrSymNT {
-								continue
-							}
-							hasTgt := false
-							for _, m := range sym.members {
-								if m == tgtID {
-									hasTgt = true
-									break
-								}
-							}
-							if !hasTgt {
-								continue
-							}
-							act := lr.effective[st][srcID]
-							if act.kind != actShift || act.nextState != nSt {
-								return nil, nil, newSourceError(exprPos, "context-sensitive %%fallback on %s diverges across atom states of expr %s", src, exprName)
+					for _, st := range entryStates {
+						for symID := range lr.transitions[st] {
+							if slices.Contains(lr.syms[symID].members, tgtID) && !lr.shiftedSymbol(st, srcID, symID) {
+								result.contextualAtoms[src] = atomTarget
 							}
 						}
 					}
@@ -978,12 +1334,12 @@ func collectUniformExprFallbacks(
 		}
 
 		if contShiftTarget != "" && !exprContToks[src] {
-			extraContFB[contShiftTarget] = append(extraContFB[contShiftTarget], src)
+			result.operators[contShiftTarget] = append(result.operators[contShiftTarget], src)
 		}
 		if atomTarget != "" {
-			extraAtomFB[atomTarget] = append(extraAtomFB[atomTarget], src)
+			result.atoms[atomTarget] = append(result.atoms[atomTarget], src)
 		}
 	}
 
-	return extraContFB, extraAtomFB, nil
+	return result, nil
 }

@@ -16,6 +16,7 @@ var prosaReserved = map[string]bool{
 	"token":    true,
 	"skip":     true,
 	"node":     true,
+	"anyof":    true,
 	"expr":     true,
 	"root":     true,
 }

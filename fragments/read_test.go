@@ -357,7 +357,7 @@ root File = Ident+
 	for _, tc := range []struct {
 		name, src, want string
 	}{
-		{"node-ref-skip", "language X\nskip WS = \" \"+\nroot R = WS\n", "expected token node expr root reference"},
+		{"node-ref-skip", "language X\nskip WS = \" \"+\nroot R = WS\n", "expected token node anyof expr root reference"},
 		{"token-ref-skip", "language X\nskip WS = \" \"+\ntoken T = WS\nroot R = T\n", "expected class pattern reference"},
 		{"skip-ref-skip", "language X\nskip WS = \" \"+\nskip WS2 = WS\nroot R = \"a\"\n", "expected class pattern reference"},
 		{"skip-ref-token", "language X\ntoken T = \"a\"\nskip WS = T\nroot R = T\n", "expected class pattern reference"},
@@ -421,6 +421,10 @@ root File = Value | left | tail
 		{"reserved-expr-decl", "language X\nnode expr = \"a\"\nroot R = \"a\"\n", "expected declaration"},
 		{"reserved-expr-capture", "language X\ntoken A = \"a\"\nroot R = A->expr\n", "expected declaration"},
 		{"reserved-expr-alias", "language X\nimport \"lex\" as expr\nroot R = \"a\"\n", "expected declaration"},
+		{"reserved-anyof-decl", "language X\nnode anyof = \"a\"\nroot R = \"a\"\n", "expected declaration"},
+		{"reserved-anyof-capture", "language X\ntoken A = \"a\"\nroot R = A->anyof\n", "expected declaration"},
+		{"reserved-anyof-alias", "language X\nimport \"lex\" as anyof\nroot R = \"a\"\n", "expected declaration"},
+		{"expr-ref-anyof", "language X\nanyof A = \"a\" | \"b\"\nexpr E = atom A\nroot R = E\n", "expected token node expr root reference"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := put(t, dir, tc.name+".prosa", tc.src)

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "cases": [
+    {"id": "english-assignment", "exclude": "The grammar uses Unicode property classes, declares a skip, and captures child nodes."},
+    {"id": "arabic-assignment", "exclude": "The grammar uses Unicode property classes and the input requires non-ASCII matches."},
+    {"id": "japanese-assignment", "exclude": "The grammar uses Unicode property classes and the input requires non-ASCII matches."},
+    {"id": "distinct-accents-with-skip-and-repetition", "exclude": "Recognition depends on Unicode property classes, non-ASCII input, skipped spaces and unbounded node repetition."},
+    {"id": "unmatched-input", "exclude": "The lexical rejection first requires matching a non-ASCII word in a Unicode property class."},
+    {"id": "committed-assignment-rejects-call", "include": "without-space-skip"},
+    {"id": "call-discards-failed-assignment-capture", "include": "without-space-skip"},
+    {"id": "malformed-eof", "include": "without-space-skip"},
+    {"id": "rejected-trailing-token", "exclude": "The expected parse rejection depends on skipping the space before the trailing token."},
+    {"id": "short-choice-leaves-shared-suffix", "include": "without-space-skip"},
+    {"id": "long-choice-strands-shared-suffix", "include": "without-space-skip"}
+  ]
+}

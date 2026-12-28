@@ -2,6 +2,9 @@ package lemonimport
 
 import (
 	"fmt"
+	"maps"
+	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -28,12 +31,28 @@ func lowerNonExprFromLALR(
 ) (*Grammar, error) {
 	work := cloneGrammar(g)
 	origWork := cloneGrammar(g)
-	reach, inClosure := computeClosureOrdered(work, roots)
+	closureRoots := append([]string(nil), roots...)
+	for _, spec := range exprSpecs {
+		for _, op := range spec.Ops {
+			if len(op.postfixHelperTails) == 0 {
+				continue
+			}
+			for _, tail := range op.TailAlts {
+				for _, sym := range tail {
+					if _, terminal := symTerminalNames(g, sym); !terminal && g.ByName[sym.Name] != nil {
+						closureRoots = append(closureRoots, sym.Name)
+					}
+				}
+			}
+		}
+	}
+	reach, inClosure := computeClosureOrdered(work, closureRoots)
 
 	// Identify nonterminals outside exprSpecs/listRules and compute cyclic SCCs.
 	isCyclic := computeNonExprCycles(work, reach, inClosure, exprSpecs, listRules)
 
 	// Repetition cannot encode blocked list entry tokens or reductions.
+	// Nullable-prefix lists have a separate proof over their original items.
 	for _, root := range roots {
 		lr := lrByRoot[root]
 		if lr == nil {
@@ -43,7 +62,7 @@ func lowerNonExprFromLALR(
 			for _, it := range items {
 				r := lr.rules[it.rule]
 				if it.dot >= len(r.rhs) {
-					if _, isList := listRules[r.lhs]; isList {
+					if spec, isList := listRules[r.lhs]; isList && spec.nullablePrefix == nil {
 						for t := 0; t <= lr.termEOF; t++ {
 							if lr.reductionBlocked(st, r, t) {
 								return nil, newSourceError(r.lhsPos, "cannot preserve blocked reduction of list %s on token %s", r.lhs, lr.termName(t))
@@ -56,16 +75,38 @@ func lowerNonExprFromLALR(
 				if sym.kind != lrSymNT {
 					continue
 				}
-				if _, isList := listRules[sym.name]; !isList {
+				spec, isList := listRules[sym.name]
+				if !isList || spec.nullablePrefix != nil {
 					continue
 				}
-				for t := 0; t < len(lr.terms); t++ {
-					if lr.firstNT[sym.ntID][t] {
-						act := lr.effective[st][t]
-						if act.kind == actReduce || act.kind == actError {
-							return nil, newSourceError(r.lhsPos, "caller %s conflicts with entering list rule %s on token %s", r.lhs, sym.name, lr.terms[t])
-						}
+				for t := range lr.terms {
+					if !lr.firstNT[sym.ntID][t] {
+						continue
 					}
+					action, hit := lr.actionAt(st, t)
+					witness := st
+					if action.kind == actReduce {
+						proof := newListEntryProof(lr, t)
+						entered, last := proof.reducesIntoListEntry(st, sym)
+						if entered {
+							if spec.closer == "" {
+								spec.reducingEntry = true
+								listRules[sym.name] = spec
+							}
+							continue
+						}
+						witness = last
+						action, hit = lr.actionAt(witness, t)
+					} else if action.kind != actError {
+						continue
+					}
+					pos := r.rhsPos[it.dot]
+					if r.id == 0 {
+						pos = lr.rules[lr.ruleIndex[sym.name][0]].lhsPos
+					}
+					return nil, newSourceError(pos,
+						"caller %s conflicts with entering list rule %s on token %s from root %s: %s wins",
+						r.lhs, sym.name, lr.termName(t), root, lr.describeAction(witness, action, hit))
 				}
 			}
 		}
@@ -92,6 +133,10 @@ func lowerNonExprFromLALR(
 		cyclicDone:     make(map[string]bool),
 		visitingCyclic: make(map[string]bool),
 		visitingRoots:  make(map[string]bool),
+	}
+
+	if err := lowerer.prepareContextualEntries(); err != nil {
+		return nil, err
 	}
 
 	// 1. Validate and lower cyclic non-expr/non-list rules uniformly across ALL roots.
@@ -147,7 +192,16 @@ func lowerNonExprFromLALR(
 			}
 		}
 		for _, op := range spec.Ops {
-			for _, alt := range op.TailAlts {
+			for i, alt := range op.TailAlts {
+				if slices.Contains(op.aliasTails, i) {
+					continue
+				}
+				if origin, helper := op.postfixHelperTails[i]; helper {
+					if err := lowerer.ensurePostfixHelperTail(parentLHS, spec.Atom, origin.altIndex, alt[origin.helperRest:]); err != nil {
+						return nil, err
+					}
+					continue
+				}
 				if err := lowerer.ensureNonExprSeqInExpr(parentLHS, spec.Atom, op.Token, alt); err != nil {
 					return nil, err
 				}
@@ -162,7 +216,13 @@ func lowerNonExprFromLALR(
 	sort.Strings(listNames)
 	for _, listName := range listNames {
 		spec := listRules[listName]
-		if err := lowerer.ensureNonExprSubtreesFromList(listName, &spec); err != nil {
+		var err error
+		if spec.nullablePrefix != nil {
+			err = lowerer.materializeNullablePrefixList(listName, &spec)
+		} else {
+			err = lowerer.ensureNonExprSubtreesFromList(listName, &spec)
+		}
+		if err != nil {
 			return nil, err
 		}
 		listRules[listName] = spec
@@ -190,6 +250,9 @@ type lalrLowerer struct {
 	exprSpecs  map[string]ExprSpec
 	listRules  map[string]listSpec
 	isCyclic   map[string]bool
+
+	contextualEntries map[string][]entryFallback // expression or item -> admitted first-step changes
+	listEntryItems    map[string]string          // list -> item when its only base is that item
 
 	// variants maps canonical NT name -> slice of emitted rules (index 0 keeps canonical name).
 	variants       map[string][]ntVariant
@@ -266,6 +329,287 @@ func computeNonExprCycles(
 	return cyclic
 }
 
+// entryFallback adds the source only to one original terminal step. The same
+// emitted rule serves every entry state, with !source on the calls that lose
+// this step to a direct shift.
+type entryFallback struct {
+	source   string
+	altIndex int
+}
+
+func (l *lalrLowerer) prepareContextualEntries() error {
+	l.contextualEntries = make(map[string][]entryFallback)
+	l.listEntryItems = make(map[string]string)
+	if len(l.g.FallbackMap) == 0 {
+		return nil
+	}
+
+	items := make(map[string]bool)
+	for name, spec := range l.listRules {
+		if spec.closer != "" || len(spec.baseAlts) != 1 || len(spec.baseAlts[0]) != 1 ||
+			len(spec.tails) != 1 || len(spec.tails[0]) != 2 {
+			continue
+		}
+		item := spec.baseAlts[0][0]
+		if !isSingleExprSelf(spec.tails[0][1], item.Name) {
+			continue
+		}
+		separator, terminal := expandTerminalMembers(l.g, spec.tails[0][0])
+		orig := l.origByName[item.Name]
+		if !terminal || len(separator) != 1 || orig == nil || len(orig.Alternatives) != 1 ||
+			len(orig.Alternatives[0].Symbols) == 0 {
+			continue
+		}
+		if _, terminal := expandTerminalMembers(l.g, orig.Alternatives[0].Symbols[0]); !terminal {
+			continue
+		}
+		l.listEntryItems[name] = item.Name
+		items[item.Name] = true
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(l.exprSpecs)) {
+		for _, source := range slices.Sorted(maps.Keys(l.exprSpecs[name].contextualAtoms)) {
+			fallback, err := l.bindContextualEntry(name, source, l.exprSpecs[name].contextualAtoms[source], true)
+			if err != nil {
+				return err
+			}
+			l.contextualEntries[name] = append(l.contextualEntries[name], fallback)
+		}
+	}
+	sources := slices.Sorted(maps.Keys(l.g.FallbackMap))
+	for _, name := range slices.Sorted(maps.Keys(items)) {
+		for _, source := range sources {
+			target := l.divergentItemFallback(name, source)
+			if target == "" {
+				continue
+			}
+			fallback, err := l.bindContextualEntry(name, source, target, false)
+			if err != nil {
+				return err
+			}
+			l.contextualEntries[name] = append(l.contextualEntries[name], fallback)
+		}
+	}
+	for name, item := range l.listEntryItems {
+		if len(l.contextualEntries[item]) != 0 {
+			spec := l.listRules[name]
+			spec.contextualItemEntry = true
+			l.listRules[name] = spec
+		}
+	}
+	return nil
+}
+
+// divergentItemFallback finds sources that sometimes shift the first terminal
+// of a one-alternative item and sometimes lose that shift.
+func (l *lalrLowerer) divergentItemFallback(name, source string) string {
+	var target string
+	blocked := false
+	for _, root := range l.roots {
+		lr := l.lrByRoot[root]
+		rules := lr.ruleIndex[name]
+		term, known := lr.termIndex[source]
+		if len(rules) == 0 || !known {
+			continue
+		}
+		rule := lr.rules[rules[0]]
+		for state := range lr.states {
+			if !slices.Contains(lr.states[state], lrItem{rule: rule.id}) {
+				continue
+			}
+			action, hit := lr.actionAt(state, term)
+			if !lr.actionShiftsSymbol(state, action, hit, rule.rhs[0]) {
+				blocked = true
+			} else if hit != term && target == "" {
+				target = lr.termName(hit)
+			}
+		}
+	}
+	if blocked {
+		return target
+	}
+	return ""
+}
+
+// bindContextualEntry proves the exact alternative and lookahead at every
+// original LR occurrence before a shared expression or cyclic item is widened.
+func (l *lalrLowerer) bindContextualEntry(name, source, target string, expression bool) (entryFallback, error) {
+	fallback := entryFallback{source: source, altIndex: -1}
+	p := l.origByName[name]
+	pos := Pos{File: l.g.Filename, Line: p.Line, Col: p.Col}
+
+	sawFallback := false
+	for _, root := range l.roots {
+		lr := l.lrByRoot[root]
+		rules := lr.ruleIndex[name]
+		if len(rules) == 0 {
+			continue
+		}
+		sourceID, targetID := lr.termIndex[source], lr.termIndex[target]
+		if lr.firstNT[lr.ntIndex[name]][sourceID] {
+			return entryFallback{}, newSourceError(pos, "cannot preserve contextual %%fallback on %s at entry to %s from root %s where %s is already a declared entry token", source, name, root, source)
+		}
+
+		leadingRule := -1
+		for _, rid := range rules {
+			r := lr.rules[rid]
+			if len(r.rhs) == 0 || (expression && lr.syms[r.rhs[len(r.rhs)-1]].name == name) {
+				continue
+			}
+			if !slices.Contains(lr.syms[r.rhs[0]].members, targetID) {
+				continue
+			}
+			if leadingRule != -1 {
+				return entryFallback{}, newSourceError(r.rhsPos[0], "contextual %%fallback on %s has several possible entry steps in %s from root %s", source, name, root)
+			}
+			leadingRule = rid
+		}
+		if leadingRule == -1 {
+			return entryFallback{}, newSourceError(pos, "cannot prove a direct entry step on %s for contextual %%fallback on %s in %s from root %s", target, source, name, root)
+		}
+
+		rule := lr.rules[leadingRule]
+		if fallback.altIndex >= 0 && fallback.altIndex != rule.altIdx {
+			return entryFallback{}, newSourceError(rule.rhsPos[0], "contextual %%fallback on %s changes the chosen entry alternative of %s under root %s", source, name, root)
+		}
+		fallback.altIndex = rule.altIdx
+		for state := range lr.states {
+			if !slices.Contains(lr.states[state], lrItem{rule: leadingRule}) {
+				continue
+			}
+			action, hit := lr.actionAt(state, sourceID)
+			if lr.shiftedSymbol(state, targetID, rule.rhs[0]) {
+				if hit == targetID && lr.actionShiftsSymbol(state, action, hit, rule.rhs[0]) {
+					sawFallback = true
+					continue
+				}
+				if action.kind == actShift && hit == sourceID && l.canGuardContextualEntry(lr, state, name) {
+					continue
+				}
+			}
+			return entryFallback{}, newSourceError(rule.rhsPos[0],
+				"cannot preserve contextual %%fallback on %s to %s at entry to %s from root %s (state %d, winning action %s)",
+				source, target, name, root, state, lr.describeAction(state, action, hit))
+		}
+	}
+	if !sawFallback {
+		return entryFallback{}, newSourceError(pos, "no proved fallback shift on %s enters %s through %s", source, name, target)
+	}
+	return fallback, nil
+}
+
+// canGuardContextualEntry checks that each entrance uses an ordinary lowered
+// call. A list's single item base can transfer its guard to the list entrance.
+// A repeated tail, Pratt operand or standalone root has no such entrance guard.
+func (l *lalrLowerer) canGuardContextualEntry(lr *lrModel, state int, name string) bool {
+	found := false
+	for _, it := range lr.states[state] {
+		r := lr.rules[it.rule]
+		if it.dot == len(r.rhs) {
+			continue
+		}
+		sym := lr.syms[r.rhs[it.dot]]
+		if sym.kind != lrSymNT || sym.name != name {
+			continue
+		}
+		if r.lhs == name && it.dot == 0 {
+			continue // LR closure through the lowered left-recursive step.
+		}
+		if _, expr := l.exprSpecs[r.lhs]; expr || r.lhsNT < 0 || !l.inClosure[r.lhs] {
+			return false
+		}
+		if _, list := l.listRules[r.lhs]; list &&
+			(it.dot != 0 || l.listEntryItems[r.lhs] != name || !l.canGuardContextualEntry(lr, state, r.lhs)) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// checkContextualListBoundary proves that a shared separator still leaves an
+// unambiguous choice between another item and the caller's continuation.
+func checkContextualListBoundary(name string, roots []string, lrByRoot map[string]*lrModel) error {
+	for _, root := range roots {
+		lr := lrByRoot[root]
+		rules := lr.ruleIndex[name]
+		if len(rules) == 0 {
+			continue
+		}
+
+		// Recover the original item and separator. Lowering may have
+		// specialized the item name in the emitted list.
+		itemFirst, separator := -1, -1
+		for _, rid := range rules {
+			r := lr.rules[rid]
+			if len(r.rhs) == 0 {
+				continue
+			}
+			first := lr.syms[r.rhs[0]]
+			if len(r.rhs) == 3 && first.name == name && len(lr.syms[r.rhs[1]].members) == 1 {
+				separator = lr.syms[r.rhs[1]].members[0]
+			}
+			if len(r.rhs) == 1 && first.kind == lrSymNT && len(lr.ruleIndex[first.name]) == 1 {
+				item := lr.rules[lr.ruleIndex[first.name][0]]
+				if len(item.rhs) > 0 && lr.syms[item.rhs[0]].kind != lrSymNT {
+					itemFirst = item.rhs[0]
+				}
+			}
+		}
+		if len(rules) != 2 || itemFirst < 0 || separator < 0 {
+			return newSourceError(lr.rules[rules[0]].lhsPos, "cannot prove the original separator and item of contextual list %s from root %s", name, root)
+		}
+		separatorName := lr.termName(separator)
+
+		for state, items := range lr.states {
+			for _, it := range items {
+				r := lr.rules[it.rule]
+				if r.lhs == name || r.lhsNT < 0 || it.dot >= len(r.rhs) {
+					continue
+				}
+				sym := lr.syms[r.rhs[it.dot]]
+				if sym.kind != lrSymNT || sym.name != name {
+					continue
+				}
+
+				suffix := r.rhs[it.dot+1:]
+				if len(suffix) == 0 || lr.syms[suffix[0]].kind == lrSymNT {
+					return newSourceError(r.rhsPos[it.dot], "cannot prove caller %s leaves separator %s of contextual list %s from root %s", r.lhs, separatorName, name, root)
+				}
+				afterList := lr.transitions[state][sym.id]
+				if !lr.shiftedSymbol(afterList, separator, suffix[0]) {
+					continue
+				}
+				if len(suffix) == 1 || lr.syms[suffix[1]].kind == lrSymNT {
+					return newSourceError(r.rhsPos[it.dot+1], "cannot preserve caller %s continuation after shared separator %s of contextual list %s from root %s", r.lhs, separatorName, name, root)
+				}
+				afterSeparator := lr.transitions[afterList][suffix[0]]
+				for term := range lr.terms {
+					if lr.shiftedSymbol(afterSeparator, term, suffix[1]) && lr.shiftedSymbol(afterSeparator, term, itemFirst) {
+						return newSourceError(r.rhsPos[it.dot+2], "caller %s and contextual list %s both shift %s after separator %s from root %s", r.lhs, name, lr.termName(term), separatorName, root)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (l *lalrLowerer) contextualEntryGuards(state int, name string) []string {
+	if item := l.listEntryItems[name]; item != "" {
+		name = item
+	}
+	var blocked []string
+	for _, fallback := range l.contextualEntries[name] {
+		rule := l.lr.rules[l.lr.ruleIndex[name][fallback.altIndex]]
+		term := l.lr.termIndex[fallback.source]
+		if !l.lr.shiftedSymbol(state, term, rule.rhs[0]) {
+			blocked = append(blocked, fallback.source)
+		}
+	}
+	return blocked
+}
+
 func (l *lalrLowerer) ensureRootCanonical(ntName string) error {
 	if !l.rootSet[ntName] || len(l.variants[ntName]) > 0 {
 		return nil
@@ -296,11 +640,11 @@ func (l *lalrLowerer) ensureRootCanonical(ntName string) error {
 	return err
 }
 
-func (l *lalrLowerer) resolveAcyclicChildAt(cur int, childName string) (string, []string, error) {
+func (l *lalrLowerer) resolveAcyclicChildAt(cur int, childName string, call lrItem) (string, []string, error) {
 	if err := l.ensureRootCanonical(childName); err != nil {
 		return "", nil, err
 	}
-	canMatch, entryGuards, err := l.tryReuseCanonicalWithEntryGuard(cur, childName)
+	canMatch, entryGuards, err := l.tryReuseCanonicalWithEntryGuard(cur, childName, call)
 	if err != nil {
 		return "", nil, err
 	}
@@ -312,6 +656,175 @@ func (l *lalrLowerer) resolveAcyclicChildAt(cur int, childName string) (string, 
 		return "", nil, err
 	}
 	return specName, nil, nil
+}
+
+type listEntryKey struct {
+	state int
+	item  lrItem
+}
+
+type listEntryWitness struct {
+	state      int
+	reductions uint64
+}
+
+// withPrefix adds the reductions already taken before this trace.
+func (w listEntryWitness) withPrefix(reductions uint64) listEntryWitness {
+	// A memoized chain can represent many uses of the same empty helper.
+	w.reductions += min(reductions, math.MaxUint64-w.reductions)
+	return w
+}
+
+func (w *listEntryWitness) keepFurthest(candidate listEntryWitness) {
+	if candidate.reductions > w.reductions {
+		*w = candidate
+	}
+}
+
+type listEntryResult struct {
+	action  lrActionKind
+	witness listEntryWitness
+	rules   map[int]bool // rules required by a successful proof
+}
+
+type listEntryProof struct {
+	lr          *lrModel
+	term        int
+	active      map[int]bool
+	memo        map[listEntryKey]listEntryResult
+	evaluations int // item paths walked, excluding memo hits
+}
+
+func newListEntryProof(lr *lrModel, term int) *listEntryProof {
+	return &listEntryProof{lr: lr, term: term, active: make(map[int]bool), memo: make(map[listEntryKey]listEntryResult)}
+}
+
+// reducesIntoListEntry follows the original base on one lookahead. When
+// the base is empty, a shift must come from an original tail after the goto.
+func (proof *listEntryProof) reducesIntoListEntry(state int, list lrSym) (bool, int) {
+	lr := proof.lr
+	witness := listEntryWitness{state: state}
+	for _, rid := range lr.ruleIndex[list.name] {
+		rule := lr.rules[rid]
+		if len(rule.rhs) != 0 && rule.rhs[0] == list.id {
+			continue
+		}
+		result := proof.traceListEntryRule(state, rule, 0)
+		witness.keepFurthest(result.witness)
+		switch result.action {
+		case actShift:
+			return true, witness.state
+		case actReduce:
+			next, ok := lr.transitions[state][list.id]
+			if !ok {
+				return false, witness.state
+			}
+			base := listEntryWitness{state: next, reductions: 1}.withPrefix(result.witness.reductions)
+			witness.keepFurthest(base)
+			for _, tailID := range lr.ruleIndex[list.name] {
+				tail := lr.rules[tailID]
+				if len(tail.rhs) <= 1 || tail.rhs[0] != list.id {
+					continue
+				}
+				result := proof.traceListEntryRule(next, tail, 1)
+				witness.keepFurthest(result.witness.withPrefix(base.reductions))
+				if result.action == actShift {
+					return true, witness.state
+				}
+			}
+			return false, witness.state
+		}
+	}
+	return false, witness.state
+}
+
+func (lr *lrModel) shiftsThroughListChild(state int, name string, term int) bool {
+	proof := newListEntryProof(lr, term)
+	for _, rid := range lr.ruleIndex[name] {
+		if proof.traceListEntryRule(state, lr.rules[rid], 0).action == actShift {
+			return true
+		}
+	}
+	return false
+}
+
+// traceListEntryRule checks one original item path until it shifts the
+// lookahead or completes without consuming it. Evaluate each state and
+// item once per lookahead proof. A cached success must still obey the
+// rule-reentry check in the current stack. A failed trace stays unproved.
+func (proof *listEntryProof) traceListEntryRule(state int, rule lrRule, dot int) listEntryResult {
+	if proof.active[rule.id] {
+		return listEntryResult{witness: listEntryWitness{state: state}}
+	}
+	key := listEntryKey{state, lrItem{rule: rule.id, dot: dot}}
+	if result, ok := proof.memo[key]; ok {
+		for rid := range result.rules {
+			if proof.active[rid] {
+				return listEntryResult{witness: listEntryWitness{state: state}}
+			}
+		}
+		return result
+	}
+	proof.active[rule.id] = true
+	proof.evaluations++
+	result := proof.walkListEntryRule(state, rule, dot)
+	delete(proof.active, rule.id)
+	proof.memo[key] = result
+	return result
+}
+
+// Each child reduction must finish the exact item before the caller can
+// take its goto from the known state.
+func (proof *listEntryProof) walkListEntryRule(state int, rule lrRule, dot int) listEntryResult {
+	lr := proof.lr
+	position := listEntryWitness{state: state}
+	furthest := position
+	needed := map[int]bool{rule.id: true}
+
+	for ; dot <= len(rule.rhs); dot++ {
+		if !slices.Contains(lr.states[state], lrItem{rule: rule.id, dot: dot}) {
+			break
+		}
+		action, hit := lr.actionAt(state, proof.term)
+		if dot == len(rule.rhs) {
+			if action.kind == actReduce && action.ruleID == rule.id {
+				return listEntryResult{action: actReduce, witness: position, rules: needed}
+			}
+			break
+		}
+		symbol := lr.syms[rule.rhs[dot]]
+		if symbol.kind != lrSymNT {
+			if lr.actionShiftsSymbol(state, action, hit, symbol.id) {
+				return listEntryResult{action: actShift, witness: position, rules: needed}
+			}
+			break
+		}
+		var reduced listEntryResult
+		for _, childID := range lr.ruleIndex[symbol.name] {
+			child := proof.traceListEntryRule(state, lr.rules[childID], 0)
+			progress := child.witness.withPrefix(position.reductions)
+			furthest.keepFurthest(progress)
+			if child.action == actShift {
+				maps.Copy(needed, child.rules)
+				return listEntryResult{action: actShift, witness: progress, rules: needed}
+			}
+			if child.action == actReduce {
+				// A list tail can use this same empty reduction before
+				// shifting. Keep checking the child's other item paths.
+				reduced = child
+			}
+		}
+		next, ok := lr.transitions[state][symbol.id]
+		if reduced.action != actReduce || !ok {
+			break
+		}
+		maps.Copy(needed, reduced.rules)
+		state = next
+		reductions := reduced.witness.withPrefix(position.reductions).reductions
+		position = listEntryWitness{state: next, reductions: 1}.withPrefix(reductions)
+		furthest.keepFurthest(position)
+	}
+	return listEntryResult{witness: furthest}
 }
 
 type matchedRuleOccurrence struct {
@@ -385,6 +898,12 @@ func (l *lalrLowerer) ensureNonExprSeqInExpr(exprName, exprAtom, leadTok string,
 		}
 		return 2, true
 	}, fmt.Sprintf("expression tail in %s", exprName))
+}
+
+func (l *lalrLowerer) ensurePostfixHelperTail(exprName, exprAtom string, altIndex int, syms []RHSSymbol) error {
+	return l.resolveChildSeqInParentRules(exprName, exprAtom, syms, func(_ *lrModel, r lrRule, _ []RHSSymbol) (int, bool) {
+		return 2, r.altIdx == altIndex
+	}, fmt.Sprintf("postfix helper tail in %s", exprName))
 }
 
 func (l *lalrLowerer) ensureNonExprSubtreesFromList(listName string, spec *listSpec) error {
@@ -547,11 +1066,10 @@ func (l *lalrLowerer) resolveChildSeqInParentRules(
 			lrSym := occ.lr.syms[sid]
 
 			if lrSym.kind != lrSymNT {
-				nextSt, hasNext := occ.lr.transitions[cur][sid]
-				if !hasNext {
+				if _, hasNext := occ.lr.transitions[cur][sid]; !hasNext {
 					return newSourceError(sym.Pos, "missing LR transition on %s in %s", lrSym.name, errContext)
 				}
-				acc := l.acceptedTermsForShift(cur, lrSym, nextSt)
+				acc := l.acceptedTermsForShift(cur, lrSym, occ.rule, targetStep)
 				if len(acc) == 0 {
 					return newSourceError(sym.Pos, "terminal %s in %s is overridden by Lemon conflict resolution", lrSym.name, errContext)
 				}
@@ -565,13 +1083,14 @@ func (l *lalrLowerer) resolveChildSeqInParentRules(
 			}
 
 			name := orig.Name
+			call := lrItem{rule: occ.rule.id, dot: targetStep}
 			var tName string
 			var guards []string
 			if l.isCyclic[name] {
 				if err := l.lowerCyclicNT(name); err != nil {
 					return err
 				}
-				blkFirst, safeAtEntry := l.computeBlockedFirst(cur, name)
+				blkFirst, safeAtEntry := l.blockedFirstAtCall(cur, name, call)
 				if !safeAtEntry {
 					return newSourceError(sym.Pos, "nullable recursive child %s conflict in %s", name, errContext)
 				}
@@ -579,10 +1098,19 @@ func (l *lalrLowerer) resolveChildSeqInParentRules(
 				guards = blkFirst
 			} else {
 				var err error
-				tName, guards, err = l.resolveAcyclicChildAt(cur, name)
+				tName, guards, err = l.resolveAcyclicChildAt(cur, name, call)
 				if err != nil {
 					return err
 				}
+			}
+			if kPos == 0 && l.listRules[parentLHS].reducingEntry {
+				// The ordinary entry guard only sees a direct shift. A list
+				// item can start after exact nullable reductions at this
+				// base or tail occurrence.
+				guards = l.removeProvedEntryGuards(cur, name, guards)
+			}
+			if l.listEntryItems[parentLHS] != name || occ.prefixLen != 0 {
+				guards = append(guards, l.contextualEntryGuards(cur, name)...)
 			}
 			if !foundMatch {
 				foundMatch = true
@@ -768,7 +1296,7 @@ func (l *lalrLowerer) traceNTAt(entryState int, ntName string, shallowCyclic boo
 			}
 
 			if lrSym.kind != lrSymNT {
-				acc := l.acceptedTermsForShift(cur, lrSym, nextSt)
+				acc := l.acceptedTermsForShift(cur, lrSym, r, k)
 				if len(acc) == 0 {
 					// Step overridden by S/R reduction or explicit error in cur.
 					dead = true
@@ -785,21 +1313,24 @@ func (l *lalrLowerer) traceNTAt(entryState int, ntName string, shallowCyclic boo
 
 			childName := sym.Name
 			if _, isE := l.exprSpecs[childName]; isE {
+				sym.GuardNot = append(sym.GuardNot, l.contextualEntryGuards(cur, childName)...)
 				newSyms = append(newSyms, sym)
-				altSig = append(altSig, "E["+childName+"]")
+				altSig = append(altSig, "E["+childName+"]/!"+strings.Join(sym.GuardNot, ","))
 				cur = nextSt
 				continue
 			}
 			if _, isL := l.listRules[childName]; isL {
+				sym.GuardNot = append(sym.GuardNot, l.contextualEntryGuards(cur, childName)...)
 				newSyms = append(newSyms, sym)
-				altSig = append(altSig, "L["+childName+"]")
+				altSig = append(altSig, "L["+childName+"]/!"+strings.Join(sym.GuardNot, ","))
 				cur = nextSt
 				continue
 			}
 
 			// Child nonterminal: check blocked entry FIRST tokens at cur.
+			call := lrItem{rule: r.id, dot: k}
 			if shallowCyclic {
-				blkFirst, safeAtEntry := l.computeBlockedFirst(cur, childName)
+				blkFirst, safeAtEntry := l.blockedFirstAtCall(cur, childName, call)
 				if !safeAtEntry {
 					return nil, "", false, nil, newSourceError(sym.Pos, "nullable child conflict entering %s inside recursive rule %s", childName, ntName)
 				}
@@ -815,11 +1346,12 @@ func (l *lalrLowerer) traceNTAt(entryState int, ntName string, shallowCyclic boo
 					guardNot = blkFirst
 				} else {
 					var err error
-					targetName, guardNot, err = l.resolveAcyclicChildAt(cur, childName)
+					targetName, guardNot, err = l.resolveAcyclicChildAt(cur, childName, call)
 					if err != nil {
 						return nil, "", false, nil, err
 					}
 				}
+				guardNot = append(guardNot, l.contextualEntryGuards(cur, childName)...)
 				ns := sym
 				ns.Name = targetName
 				if len(guardNot) > 0 {
@@ -838,7 +1370,7 @@ func (l *lalrLowerer) traceNTAt(entryState int, ntName string, shallowCyclic boo
 				if err := l.lowerCyclicNT(childName); err != nil {
 					return nil, "", false, nil, err
 				}
-				blkFirst, safeAtEntry := l.computeBlockedFirst(cur, childName)
+				blkFirst, safeAtEntry := l.blockedFirstAtCall(cur, childName, call)
 				if !safeAtEntry {
 					return nil, "", false, nil, newSourceError(sym.Pos, "nullable recursive child %s conflict at %s", childName, ntName)
 				}
@@ -846,12 +1378,13 @@ func (l *lalrLowerer) traceNTAt(entryState int, ntName string, shallowCyclic boo
 				guardNot = blkFirst
 			} else {
 				var err error
-				targetName, guardNot, err = l.resolveAcyclicChildAt(cur, childName)
+				targetName, guardNot, err = l.resolveAcyclicChildAt(cur, childName, call)
 				if err != nil {
 					return nil, "", false, nil, err
 				}
 			}
 
+			guardNot = append(guardNot, l.contextualEntryGuards(cur, childName)...)
 			ns := sym
 			ns.Name = targetName
 			if len(guardNot) > 0 {
@@ -897,29 +1430,60 @@ func (l *lalrLowerer) traceNTAt(entryState int, ntName string, shallowCyclic boo
 	return outAlts, strings.Join(sigParts, "||"), hasEmpty, uniqueTokensInOrder(emptyBlkAll), nil
 }
 
-// acceptedTermsForShift returns all terminals in l.lr that perform ACT_SHIFT(nextSt)
-// at state st, preserving declared member order first and sorted %fallback additions second.
-func (l *lalrLowerer) acceptedTermsForShift(st int, lrSym lrSym, nextSt int) []string {
-	isMember := make(map[int]bool, len(lrSym.members))
-	var declaredOrdered []string
-	for _, ti := range lrSym.members {
-		isMember[ti] = true
-		if act := l.lr.effective[st][ti]; act.kind == actShift && act.nextState == nextSt {
-			declaredOrdered = append(declaredOrdered, l.lr.terms[ti])
+// acceptedTermsForShift preserves declared member order and sorts additions.
+// A proved contextual first step uses the same members in every variant. Its
+// caller guard enforces the states where Lemon shifts the source elsewhere.
+func (l *lalrLowerer) acceptedTermsForShift(state int, sym lrSym, rule lrRule, position int) []string {
+	var declared, extras []string
+	for _, term := range sym.members {
+		if l.lr.shiftedSymbol(state, term, sym.id) {
+			declared = append(declared, l.lr.terms[term])
 		}
 	}
 
-	var fallbackExtras []string
-	for t := 0; t < len(l.lr.terms); t++ {
-		if isMember[t] {
-			continue
-		}
-		if l.lr.effective[st][t].kind == actShift && l.lr.effective[st][t].nextState == nextSt {
-			fallbackExtras = append(fallbackExtras, l.lr.terms[t])
+	for term, name := range l.lr.terms {
+		if !slices.Contains(sym.members, term) && l.lr.shiftedSymbol(state, term, sym.id) {
+			extras = append(extras, name)
 		}
 	}
-	sort.Strings(fallbackExtras)
-	return append(declaredOrdered, fallbackExtras...)
+	if position == 0 {
+		for _, entry := range l.contextualEntries[rule.lhs] {
+			if entry.altIndex == rule.altIdx && !slices.Contains(extras, entry.source) {
+				extras = append(extras, entry.source)
+			}
+		}
+	}
+	sort.Strings(extras)
+	return append(declared, extras...)
+}
+
+// Recheck an original call in a conversion with recursive list items.
+// A shared rule can enter through the proved item or a sibling alternative.
+// Both need the winning shift at this state, including when the shared
+// rule itself recurses.
+func (l *lalrLowerer) blockedFirstAtCall(cur int, child string, call lrItem) ([]string, bool) {
+	guards, safe := l.computeBlockedFirst(cur, child)
+	lr := l.lr
+	if !lr.hasRecursivePrefixItems || len(guards) == 0 || !slices.Contains(lr.states[cur], call) {
+		return guards, safe
+	}
+	guards = l.removeProvedEntryGuards(cur, child, guards)
+	// A cyclic child uses one shared rule. If a guarded lookahead starts
+	// with a reduction, masking the child could also mask its empty return.
+	if len(guards) > 0 && l.isCyclic[child] && lr.nullable[lr.ntIndex[child]] {
+		for _, token := range guards {
+			if lr.effective[cur][lr.termIndex[token]].kind == actReduce {
+				return guards, false
+			}
+		}
+	}
+	return guards, safe
+}
+
+func (l *lalrLowerer) removeProvedEntryGuards(cur int, child string, guards []string) []string {
+	return slices.DeleteFunc(guards, func(token string) bool {
+		return l.lr.shiftsThroughListChild(cur, child, l.lr.termIndex[token])
+	})
 }
 
 // computeBlockedFirst computes which terminals in FIRST(childNT) are prevented
@@ -933,6 +1497,7 @@ func (l *lalrLowerer) computeBlockedFirst(cur int, childName string) ([]string, 
 		return nil, true
 	}
 	var blocked []string
+	safe := true
 	for t := 0; t < len(l.lr.terms); t++ {
 		if !l.lr.firstNT[ntID][t] {
 			continue
@@ -947,6 +1512,19 @@ func (l *lalrLowerer) computeBlockedFirst(cur int, childName string) ([]string, 
 		// rather than childNT (when childNT was overridden)? Check act.kind != actShift
 		// or actShift does not advance any childNT rule item!
 		entersChild := false
+		if act.kind == actReduce {
+			entersChild = l.entersNullablePrefixList(childName, t, act)
+			if !entersChild && l.mayStartWithNullablePrefixList(childName, t) {
+				// An unproved reduction chain could still enter a lowered
+				// list. A negative guard would silently drop that path.
+				safe = false
+			} else if !entersChild && l.mayStartWithReducingList(childName) {
+				// The shift can belong to the item or to the caller after
+				// the list reduces empty. Prove it from this caller's item.
+				entersChild = l.lr.shiftsThroughListChild(cur, childName, t)
+				safe = safe && entersChild
+			}
+		}
 		if act.kind == actShift {
 			// Check whether target state contains dot>=1 of a rule whose root or initial chain belongs to childName,
 			// OR any item in cur with dot==0 for childName (or transitive) has dot sym containing t!
@@ -967,7 +1545,6 @@ func (l *lalrLowerer) computeBlockedFirst(cur int, childName string) ([]string, 
 	}
 	sort.Strings(blocked)
 
-	safe := true
 	if l.lr.nullable[ntID] && len(blocked) > 0 {
 		// Prepending !T before a nullable nonterminal kills its empty branch too.
 		// Check whether childName actually reduces on any token in blocked!
@@ -982,6 +1559,15 @@ func (l *lalrLowerer) computeBlockedFirst(cur int, childName string) ([]string, 
 		}
 	}
 	return blocked, safe
+}
+
+func (l *lalrLowerer) mayStartWithReducingList(child string) bool {
+	for name, spec := range l.listRules {
+		if spec.reducingEntry && l.ntCanStartRule(child, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *lalrLowerer) ntCanStartRule(outerNT, innerNT string) bool {
@@ -1022,12 +1608,17 @@ func (l *lalrLowerer) ntCanStartRule(outerNT, innerNT string) bool {
 // at entry (and zero internal step or end-guard differences). If so, returns
 // `(true, blockedFirstTokens, nil)` so the call site emits `!T childName` and
 // preserves the original rule name `childName`!
-func (l *lalrLowerer) tryReuseCanonicalWithEntryGuard(cur int, childName string) (bool, []string, error) {
+func (l *lalrLowerer) tryReuseCanonicalWithEntryGuard(cur int, childName string, call lrItem) (bool, []string, error) {
 	if err := l.ensureRootCanonical(childName); err != nil {
 		return false, nil, err
 	}
-	blkFirst, safeAtEntry := l.computeBlockedFirst(cur, childName)
+	blkFirst, safeAtEntry := l.blockedFirstAtCall(cur, childName, call)
 	if !safeAtEntry || len(blkFirst) == 0 {
+		return false, nil, nil
+	}
+	if lr := l.lr; lr.hasRecursivePrefixItems && lr.nullable[lr.ntIndex[childName]] {
+		// A guard on the whole child can also hide a valid empty return.
+		// Leave this case to context-specific lowering.
 		return false, nil, nil
 	}
 	canonList := l.variants[childName]
@@ -1124,11 +1715,10 @@ func stringsEqualSlice(a, b []string) bool {
 	return true
 }
 
-// computeBlockedReduces returns all terminal names t where rule r at state endSt
-// expects/can reach caller after reducing r (via LALR(1) follow or caller fallback)
-// yet effectiveAction(endSt, t) does NOT execute REDUCE(r).
+// computeBlockedReduces combines proved shared-item guards with tokens that
+// expect a rule's reduction but select another original action.
 func (l *lalrLowerer) computeBlockedReduces(endSt int, r lrRule) ([]string, error) {
-	var blocked []string
+	blocked := slices.Clone(l.lr.prefixItemEndGuards[r.id])
 	for t := 0; t <= l.lr.termEOF; t++ {
 		if !l.lr.reductionBlocked(endSt, r, t) {
 			continue
@@ -1139,5 +1729,5 @@ func (l *lalrLowerer) computeBlockedReduces(endSt int, r lrRule) ([]string, erro
 		blocked = append(blocked, l.lr.terms[t])
 	}
 	sort.Strings(blocked)
-	return blocked, nil
+	return slices.Compact(blocked), nil
 }

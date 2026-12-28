@@ -60,7 +60,7 @@ type generator struct {
 type emitted struct{ Name, Parameters, Result, Body string }
 type tokenModel struct {
 	Internal, Public, Rule string
-	Skip                   bool
+	Skip, Named            bool
 }
 type fileModel struct {
 	Package            string
@@ -68,7 +68,10 @@ type fileModel struct {
 	Functions          []emitted
 	Tokens             []tokenModel
 	HasSkips           bool
+	HasAnyof           bool
 	Start              string
+	StartRule          string
+	Recovery           []recoveryProduction
 	Standalone         bool
 	LexicalOnly        bool
 	NeedEmptyLex       bool
@@ -90,6 +93,10 @@ var runtimeTemplate string
 // before executing the template over resolved declarations. It never reparses
 // Program.Source or Declaration.Body.
 func Generate(p *f.Program, options Options) ([]byte, error) {
+	return generate(p, options, nil)
+}
+
+func generate(p *f.Program, options Options, checked func(*generator)) ([]byte, error) {
 	if p == nil || (!options.LexicalOnly && p.Selected == nil) {
 		return nil, fmt.Errorf("missing resolved selection")
 	}
@@ -145,10 +152,21 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 		}
 		g.names[d.ID] = n
 	}
+	lists, err := g.lowerRecursiveLists()
+	if err != nil {
+		return nil, err
+	}
+	p = g.p
+	if selected != nil && len(lists) > 0 {
+		selected, _ = g.lookup(selected.ID)
+	}
 	if err := g.bind(); err != nil {
 		return nil, err
 	}
 	if err := g.validate(); err != nil {
+		return nil, err
+	}
+	if err := g.validateListBoundaries(selected, lists); err != nil {
 		return nil, err
 	}
 	visited := map[f.Identity]bool{}
@@ -198,6 +216,9 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 			g.declarations = append(g.declarations, d)
 		}
 	}
+	if err := g.validateAnyof(selected); err != nil {
+		return nil, err
+	}
 	if options.LexicalOnly {
 		for _, d := range g.declarations {
 			if d.Kind != "class" && d.Kind != "pattern" && d.Kind != "token" {
@@ -229,6 +250,31 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 				if b.Guard != "" {
 					e.Body = fmt.Sprintf("p.Guard(%s, %s)", e.Body, b.Guard)
 				}
+				for i, p := range b.Parameters {
+					if i > 0 {
+						e.Parameters += ", "
+					}
+					e.Parameters += p.Name + " " + p.Type
+				}
+			}
+		} else if d.Kind == "anyof" {
+			m.HasAnyof = true
+			e.Result = "p.Rule"
+			slot, kind := strconv.Quote(d.FlatName), fmt.Sprintf("tree.Kind(%q)", d.FlatName)
+			if options.Bindings != nil {
+				// bind refuses anyof bindings without slot and kind.
+				slot, kind = b.Slot, b.Kind
+			}
+			alts := anyofAlternatives(d.Expression)
+			parts := make([]string, len(alts))
+			for i, alt := range alts {
+				parts[i] = fmt.Sprintf("p.Make(%s, %s, %s)", slot, kind, g.node(alt, b))
+				if options.Bindings != nil && b.Guard != "" {
+					parts[i] = fmt.Sprintf("p.Guard(%s, %s)", parts[i], b.Guard)
+				}
+			}
+			e.Body = fmt.Sprintf("p.Choose(p.ChoiceSpec{Policy: p.All, Slot: %s}, %s)", slot, strings.Join(parts, ", "))
+			if options.Bindings != nil {
 				for i, p := range b.Parameters {
 					if i > 0 {
 						e.Parameters += ", "
@@ -305,7 +351,7 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 		tokenIdx, skipIdx := 0, 0
 		for _, d := range g.declarations {
 			if d.Kind == "token" {
-				m.Tokens = append(m.Tokens, tokenModel{Internal: fmt.Sprintf("$token%d", tokenIdx), Public: d.FlatName, Rule: g.names[d.ID] + "()"})
+				m.Tokens = append(m.Tokens, tokenModel{Internal: fmt.Sprintf("$token%d", tokenIdx), Public: d.FlatName, Rule: g.names[d.ID] + "()", Named: true})
 				tokenIdx++
 			} else if d.Kind == "skip" {
 				m.Tokens = append(m.Tokens, tokenModel{Internal: fmt.Sprintf("$skip%d", skipIdx), Rule: g.names[d.ID] + "()", Skip: true})
@@ -322,6 +368,16 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 		if g.usedProsaASCIIFold {
 			m.NeedASCIIFold = true
 		}
+		if selected.Kind == "expr" {
+			m.Start = fmt.Sprintf("p.Make(%q, tree.Kind(%q), %s())", selected.FlatName, selected.FlatName, g.names[selected.ID])
+		} else if isParserRuleKind(selected.Kind) {
+			m.Start = g.names[selected.ID] + "()"
+		}
+		if m.Start != "" {
+			m.StartRule = g.names[selected.ID]
+			m.Recovery = g.recoveryProductions()
+		}
+		g.imports["errors"] = "errors"
 		rt, err := template.New("runtime").Parse(runtimeTemplate)
 		if err != nil {
 			return nil, err
@@ -331,14 +387,10 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 			return nil, err
 		}
 		m.Runtime = rtOut.String()
-		if selected.Kind == "expr" {
-			m.Start = fmt.Sprintf("p.Make(%q, tree.Kind(%q), %s())", selected.FlatName, selected.FlatName, g.names[selected.ID])
-		} else if isParserRuleKind(selected.Kind) {
-			m.Start = g.names[selected.ID] + "()"
-		}
 		for alias, path := range map[string]string{"fmt": "fmt", "io": "io", "sort": "sort", "strings": "strings", "utf8": "unicode/utf8", "scan": "github.com/xiam/bytescan", "core": "github.com/xiam/bytescan/rules/core", "p": "github.com/xiam/leafkit/parser", "tree": "github.com/xiam/leafkit/tree"} {
 			g.imports[alias] = path
 		}
+		g.imports["cursor"] = "github.com/xiam/bytescan/cursor"
 		if m.NeedFold || g.usedUnicode {
 			g.imports["unicode"] = "unicode"
 		}
@@ -445,6 +497,9 @@ func Generate(p *f.Program, options Options) ([]byte, error) {
 			return nil, &BindingError{Err: err}
 		}
 		return nil, err
+	}
+	if checked != nil {
+		checked(g)
 	}
 	return result, nil
 }
@@ -602,13 +657,16 @@ func (g *generator) bind() error {
 		}
 		bound[d.ID] = true
 		if !isParserRuleKind(d.Kind) {
-			return &BindingError{Err: g.fail(d, d.Expression, "rule binding requires node, expr, or root")}
+			return &BindingError{Err: g.fail(d, d.Expression, "rule binding requires node, anyof, expr, or root")}
 		}
 		if d.Kind == "expr" && r.Kind != "" {
 			return &BindingError{Err: g.fail(d, d.Expression, "expr rule binding does not accept kind; declare operator kinds on expr operators")}
 		}
 		if d.Kind != "expr" && (r.Slot == "") != (r.Kind == "") {
 			return &BindingError{Err: g.fail(d, d.Expression, "slot and kind must be supplied together")}
+		}
+		if err := g.anyofBindingError(d, r); err != nil {
+			return err
 		}
 		for _, s := range []string{r.Slot, r.Kind, r.Guard} {
 			if s != "" && !expression(s) {
@@ -631,7 +689,7 @@ func (g *generator) bind() error {
 		if r.UnboundedLookahead && effPolicy == "longest" {
 			return &BindingError{Err: g.fail(d, d.Expression, "unboundedLookahead applies only to choicePolicy first")}
 		}
-		if r.Lookahead > 0 && effPolicy == "longest" && hasMultiChoice(d.Expression) {
+		if r.Lookahead > 0 && effPolicy == "longest" && hasPolicyChoice(d) {
 			return &BindingError{Err: g.fail(d, d.Expression, "lookahead applies only to choicePolicy first")}
 		}
 		seen := map[string]bool{}
@@ -674,7 +732,7 @@ func (g *generator) bind() error {
 			if effPolicy == "" {
 				effPolicy = g.options.ChoicePolicy
 			}
-			if rb.Lookahead > 0 && effPolicy == "longest" && hasMultiChoice(d.Expression) {
+			if rb.Lookahead > 0 && effPolicy == "longest" && hasPolicyChoice(d) {
 				return &BindingError{Err: g.fail(d, d.Expression, "defaultRules lookahead applies only to choicePolicy first")}
 			}
 			if d.Kind == "expr" || !dr.Transparent {
@@ -682,6 +740,9 @@ func (g *generator) bind() error {
 				if d.Kind != "expr" {
 					rb.Kind = strconv.Quote(dr.KindPrefix + d.FlatName)
 				}
+			}
+			if err := g.anyofBindingError(d, rb); err != nil {
+				return err
 			}
 			g.rules[d.ID] = rb
 			g.autoBound[d.ID] = true
@@ -829,6 +890,10 @@ func (g *generator) lookaheadPatterns(e *f.Expr) []string {
 }
 
 func (g *generator) node(e *f.Expr, b RuleBinding) string {
+	return g.nodeWithRecovery(e, b, nil)
+}
+
+func (g *generator) nodeWithRecovery(e *f.Expr, b RuleBinding, sites map[*f.Expr]bool) string {
 	if e.Kind == f.LookaheadPos || e.Kind == f.LookaheadNeg {
 		pats := g.lookaheadPatterns(e.Children[0])
 		if e.Kind == f.LookaheadPos {
@@ -852,7 +917,7 @@ func (g *generator) node(e *f.Expr, b RuleBinding) string {
 	}
 	var children []string
 	for _, c := range e.Children {
-		children = append(children, g.node(c, b))
+		children = append(children, g.nodeWithRecovery(c, b, sites))
 	}
 	switch e.Kind {
 	case f.ReferenceExpr:
@@ -921,7 +986,11 @@ func (g *generator) node(e *f.Expr, b RuleBinding) string {
 		}
 		return call("p.Seq", parts)
 	case f.Capture:
-		return fmt.Sprintf("p.Bind(%q, %s)", e.Text, children[0])
+		binding := fmt.Sprintf("p.Bind(%q, %s)", e.Text, children[0])
+		if sites[e] {
+			return fmt.Sprintf("recoverCapture(%q, %s)", e.Text, binding)
+		}
+		return binding
 	}
 	panic("validated node operator: " + e.Kind)
 }

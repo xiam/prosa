@@ -96,7 +96,7 @@ retaining the lexer's selected kind.
 `Tokens(source, input)` returns every non-skipped token with exact UTF-8 byte spans,
 omitting matches from active `skip` declarations while preserving byte offsets on
 remaining tokens, and rejects unknown characters and invalid UTF-8. Grammars
-without `skip` declarations emit no skip table and retain byte-identical output.
+without `skip` declarations omit the skip table and skip filtering.
 If the selection is a node/root, `Grammar()` returns its LeafKit grammar (with
 every emitted node/root rule registered for `p.Ref` resolution) and
 `Parse(source, input)` consumes the complete input and returns its AST root.
@@ -117,6 +117,110 @@ or any downstream parser package at runtime. `TestAssignments`,
 `TestLexicalPrecedenceAndEnds` and `TestFragmentEmissionAndLexicalCoverage`
 exercise captures, tie priority, maximal munch, lexical backtracking ends,
 folding, complements, zero-length lexical components and decimal exact counts.
+
+## Structured diagnostics and scoped recovery
+
+Standalone parser packages export `ParseWithDiagnostics(source, input string,
+options ParseOptions) (ParseResult, error)`. `ParseOptions{}` reports malformed
+input without enabling recovery. The returned result holds the AST in
+`Root` on complete recognition and any input problems in `Diagnostics`.
+A lexical or unrecovered syntax failure produces one diagnostic and a nil
+root. Configuration, resource, source and construction failures return Go
+errors. LeafKit errors preserve their category for `errors.Is`, including
+`parser.ErrGrammar`, `parser.ErrLimit`, `parser.ErrSource` and
+`parser.ErrBuild`. Scanner configuration and token-size errors retain their
+ByteScan identity and also match `parser.ErrGrammar` and `parser.ErrLimit`
+respectively. `ParseOptions.Limits` uses LeafKit's zero-value defaults unless
+specified. `Parse(source, input)` continues to use the strict grammar and
+return its AST or error as before.
+
+Each `Diagnostic.Span` gives the original offending token's half-open UTF-8
+byte span, the zero-width EOF point, or the first invalid UTF-8 byte span.
+`DiagnosticLexical` covers unmatched scanner input and invalid UTF-8. A
+`DiagnosticSyntax` or `DiagnosticMissingValue` carries the original LeafKit
+`Found` offer and `Expected` patterns. Expected patterns can be compared
+with `parser.Kind`, `parser.Word` or `parser.EndOfFile` without interpreting
+a formatted error message.
+
+Set `ParseOptions.Recovery` to a `RecoverySite` with the flattened production
+name and one capture name. The production must be an emitted node or root.
+The capture must occur once in the production's own expression and be a direct,
+required member of its outer sequence after a prefix that always consumes at
+least one token. Grouping around the sequence, capture and operand is
+transparent. A name may select a direct named token or a single literal.
+The selector rejects choices, repetitions, optional or duplicate sites,
+nullable prefixes and captures of child nodes. Invalid selectors match
+`parser.ErrGrammar`.
+
+Set `SyncToken` to a declared token kind emitted by the lexer, or set
+`AtEOF: true` alone. The selected capture's failure skips to that token or
+EOF. The synchronization token stays available to the surrounding grammar.
+With EOF-only synchronization, the scan skips until EOF. At the boundary,
+an empty repair leaves the input position unchanged. The surrounding grammar
+must consume a remaining separator or complete at EOF for the repaired tree
+to be returned.
+
+A retained repair produces one `DiagnosticMissingValue` with `Recovered`
+set. `RepairSpan` runs from the start of the first skipped token through the
+end of the last skipped token, excluding the separator. When no tokens are
+skipped it is zero-width at the offending token's start or EOF. The failed
+field and skipped tokens are absent from the AST. Completed fields and later
+siblings are retained under their ordinary names. Repairs in rejected
+alternatives contribute neither diagnostics nor captures. A later unrecovered
+syntax failure returns only the terminal syntax diagnostic. Lexing finishes
+before parsing, so a lexical failure produces no partial tree.
+
+`TestGeneratedRecovery` exercises clean and repaired records, UTF-8 locations,
+strict compatibility, synchronization, failed selectors, and speculative
+choice rollback in generated packages.
+
+## Input, scanner and parser limits
+
+`TokensWithLimits(source, input, scanLimits)` applies `ScanLimits` when lexing
+standalone input. `ParseWithDiagnosticsAndScanLimits(source, input, options,
+scanLimits)` applies the same limits during a diagnostic parse, and continues
+to use `ParseOptions.Limits` for LeafKit.
+
+| Setting | Boundary |
+| --- | --- |
+| `ScanLimits.MaxInputBytes` | Inclusive byte length of the supplied string, including trivia. The check runs before UTF-8 validation and scanner construction. |
+| `ScanLimits.MaxTokenBytes` | Inclusive byte bound for one open ByteScan token, including skipped tokens and speculative scanning. A token requiring more bytes fails before emission. |
+| `ParseOptions.Limits.Steps` | LeafKit work budget for recognizing the fully tokenized input. |
+| `ParseOptions.Limits.RetainedBytes` | LeafKit replay-distance budget in source bytes. For generalized recognition, the chart measures from the initial mark. |
+
+Zero scan limits leave scanning unbounded as before. Zero LeafKit limits
+select the pinned library's finite defaults. Negative limits return a
+configuration error matching `parser.ErrGrammar`. Existing `Lexer`, `Tokens`,
+`Parse`, `ParseWithDiagnostics` and `ParseOptions` retain their signatures or
+shape and existing default settings.
+
+Exhaustion through the diagnostic parse or bounded tokenization returns a Go
+error with no tokens, root or input diagnostics from that call. Use `errors.As`
+to extract `*LimitError` and check `Stage` for `LimitInput`, `LimitScanner` or
+`LimitParser`. Every `*LimitError` matches `parser.ErrLimit` via `errors.Is`.
+Scanner exhaustion also matches `bytescan.ErrTokenTooLarge`. `ParseWithDiagnostics`
+uses the same error type for LeafKit exhaustion when no scan limits are supplied.
+
+The bounded scanner uses ByteScan's token byte guard on a dedicated cursor
+without a separate cursor retention limit. ByteScan can read the rune that
+crosses the token bound even when its context window is full, then fail the
+open token without emitting it. The bound covers speculative reads for that
+token. The cursor can additionally retain committed context and buffer input
+for decoding. The token bound sets neither a cursor-wide cap nor a memory cap.
+
+The caller already owns the input string. The generated runtime still buffers
+all significant tokens before starting LeafKit, and its token source retains
+the buffered slice for the parse. LeafKit's retention limit measures replay
+distance and does not cap that allocation or total memory usage. The input byte
+limit is the aggregate guard before token materialization, while the token byte
+limit guards one open scan. See the [Go guide](../generate-go.md#bound-generated-scanning-and-parsing)
+for usage.
+
+`TestGeneratedBudgets` verifies the three- and four-byte thresholds on `éé`,
+the input guard before lexical diagnostics, UTF-8 and skipped trivia after a
+full scanner context window, exhaustion during a tentative longer match,
+small and sufficient LeafKit budgets on 32 one-byte tokens, invalid limits,
+and the existing caller signatures and default results.
 
 ## Choice configuration
 
@@ -160,6 +264,74 @@ A capture of a choice yielding one child retains its concrete kind.
 check these settings, including byte-identical Go output for the default and
 explicit `first`.
 
+### Ambiguous declarations (`anyof`)
+
+For each `anyof Name = alt1 | alt2 | ...` declaration, the standalone generator
+emits `p.Choose(p.ChoiceSpec{Policy: p.All, Slot: "Name"}, p.Make("Name", tree.Kind("Name"), ...), ...)`.
+When a grammar contains at least one emitted `anyof` declaration:
+
+- `Builders()` includes an `Ambiguity` builder returning a `*Node` with kind
+  `tree.KindAmbiguity` (`leafkit:ambiguity`), empty `Fields`, and the surviving
+  readings in `Children`.
+- `Parse` and `ParseWithDiagnostics` unwrap whole-input `leafkit:ambiguity`
+  roots by stripping each child's synthetic `$file` wrapper and setting the
+  ambiguity node's span to the span of the unwrapped root readings so
+  `tree.Validate` succeeds even with trailing skipped input.
+- `prosaRecoveryProductions` omits every `anyof` rule and every production
+  reachable from an `anyof` rule, so `ParseWithDiagnostics` returns an error
+  matching `parser.ErrGrammar` for those recovery sites.
+
+Grammars without `anyof` emit byte-identical Go code to prior versions (no
+`Ambiguity` builder or root-unwrapping helper). `TestAnyofExamples1To4`,
+`TestAnyofRecoveryRefusal`, `TestAnyofLeftRecursionAndShadowing`,
+`TestNoAnyofHasZeroAmbiguityBoilerplate`, and `TestCLI_AnyofCheckAndRefusals`
+verify these contracts.
+
+With [host bindings](#typed-host-bindings), an `anyof` declaration needs a rule
+binding with `slot` and `kind`, from `rules` or from `defaultRules`. The
+generator emits
+`p.Choose(p.ChoiceSpec{Policy: p.All, Slot: <slot>}, p.Make(<slot>, <kind>, alt1), p.Make(<slot>, <kind>, alt2), ...)`,
+where `<slot>` and `<kind>` are the binding's Go expressions, as for a `node`.
+The slot expression is evaluated once for the choice and once per
+alternative, so it must yield the same `string` each time.
+
+- A `guard` wraps each alternative separately:
+  `p.Guard(p.Make(<slot>, <kind>, altN), <guard>)`. The predicate accepts or
+  rejects one reading at a time and sees the same view as a guard on a `node`.
+- A transparent binding (no `slot` and `kind`, or `defaultRules` with
+  `transparent: true`) fails with a `BindingError` at the declaration,
+  because LeafKit's `All` policy packs readings into a slot.
+- `parameters` and `arguments` work as on an acyclic `node`; recursive
+  `anyof` cycle members refuse them as recursive `node` rules do.
+- Capture validation (`fields`, `fieldOperands`, `requireDirectCaptures`,
+  `exactToken`, `requiredTokens`) treats the top-level alternatives as the
+  alternatives of a `node` choice. `anyof` rules take part in recursion
+  checks and `<Prefix>RegisterRules` as `node` rules do.
+- A choice nested inside an alternative uses the binding's effective
+  `choicePolicy`, `lookahead` and `unboundedLookahead`. The top-level
+  alternatives are a `p.All` choice, so `lookahead` with `longest` is accepted
+  on an `anyof` binding without nested choices. A `longest` choice that can
+  reach an `anyof` rule is refused, using each rule's effective policy.
+- Output for bindings whose grammar has no emitted `anyof` declaration is
+  unchanged.
+
+In host mode Prosa emits only rule functions. The host must:
+
+- supply `Builders.Ambiguity`, which returns a node of kind
+  `tree.KindAmbiguity` with the readings as children in the given order
+  (LeafKit v0.1.1 substitutes a default only when the builder node type is
+  `tree.Node`);
+- handle a `leafkit:ambiguity` root from `Run` when readings end at different
+  positions, where each child is a whole-input reading from the `File`
+  builder;
+- exclude `anyof` rules and productions reachable from them from its own
+  recovery sites.
+
+`TestAnyofHostBindings` compiles and runs a host token source and host-map
+guards over two `anyof` rules and a recursive rule, and checks that a guard
+on an `anyof` binding removes one reading. `TestAnyofHostBindingRules` and
+`TestCLI_AnyofCheckAndRefusals` cover binding forms and refusals.
+
 ## Typed host bindings
 
 `-bindings FILE.json` emits only host `p.Rule` functions. The host supplies
@@ -174,8 +346,8 @@ Go type; unknown JSON fields and trailing values are rejected.
 | `operands` | Map of external Prosa name to `{kind, rule, pattern?}`. Kind is `token` or `node`; `rule` is a Go expression yielding `p.Rule`. Optional `pattern` (token operands only) is a Go expression yielding `p.Pattern` and is required whenever that token is used as an `expr` operator matcher or inside a `&` / `!` lookahead predicate. |
 | `literals` | Map of decoded literal text to host Go rule expression (`p.Rule`). An absent binding uses `p.Tok(p.Word(text))`. |
 | `literalPatterns` | Optional map of decoded literal text to host Go pattern expression (`p.Pattern`) for `expr` operator matchers and `&` / `!` lookahead predicates. When absent for an `expr` or lookahead literal matcher, a matching `literals[text]` override fails at the defining expression; otherwise `p.Word(text)` is used. |
-| `defaultRules` | Optional `{slotPrefix?, kindPrefix?, choicePolicy?, lookahead?, unboundedLookahead?, transparent?}` object enabling automatic host bindings for every `node`, `root`, and `expr` declaration omitted from `rules`. Omitting `defaultRules` retains strict per-rule binding requirements. |
-| `rules` | Map of declaration selector to `RuleBinding`. Required for every `node`/`expr`/`root` in the validation closure unless `defaultRules` is set; explicit entries always override `defaultRules` and enforce their full field/capture/invariant contract. |
+| `defaultRules` | Optional `{slotPrefix?, kindPrefix?, choicePolicy?, lookahead?, unboundedLookahead?, transparent?}` object enabling automatic host bindings for every `node`, `anyof`, `root`, and `expr` declaration omitted from `rules`. `transparent: true` is refused when an `anyof` declaration relies on it. Omitting `defaultRules` retains strict per-rule binding requirements. |
+| `rules` | Map of declaration selector to `RuleBinding`. Required for every `node`/`anyof`/`expr`/`root` in the validation closure unless `defaultRules` is set; explicit entries always override `defaultRules` and enforce their full field/capture/invariant contract. |
 
 A declaration selector is its unique unqualified name, or `relative/file.prosa#Name`
 relative to the entry file's directory. Imported identities retain their own
@@ -190,8 +362,8 @@ name.
 
 | Rule binding | Meaning |
 | --- | --- |
-| `slot`, `kind` | Go expressions passed to `p.Make`. Supply both or neither. Omission emits a transparent rule, useful for inherited alternatives. |
-| `guard` | Go expression yielding `func(p.View) bool`, wrapping the result in `p.Guard`. |
+| `slot`, `kind` | Go expressions passed to `p.Make`. Supply both or neither. Omission emits a transparent rule, useful for inherited alternatives. An `anyof` declaration requires both. |
+| `guard` | Go expression yielding `func(p.View) bool`, wrapping the result in `p.Guard` (each alternative's `p.Make` for `anyof`). The guard sits outside `p.Make`, so its view holds the built node and the predicate reads the node's tokens with `v.Parts.Tokens("")`, not by capture name. |
 | `parameters` | Ordered `{name, type}` function parameters, for example an inherited `p.Rule`. |
 | `arguments` | Ordered Go expressions passed by other emitted functions when calling this rule. Count must equal parameter count. |
 | `lookahead` | Nonnegative LeafKit choice lookahead budget; zero uses LeafKit's default one token. Applies to choices within this declaration. Mutually exclusive with `unboundedLookahead: true`. |
@@ -319,7 +491,8 @@ lookahead predicates (lowered to LeafKit `p.At`/`p.Not`, contributing zero
 consumption in recursion, `expr` atom, repetition, and `exactToken` proofs), `expr` operator-precedence declarations
 (compiled to LeafKit `p.Expr` with `Prefix`, `Infix` `Left`/`Right`/`NonAssoc`,
 and `Postfix` with optional `Tail`), consuming direct and mutual recursion,
-captures, imports and roots. Host generation
+[directly recursive lists](#directly-recursive-list-lowering), captures, imports
+and roots. Host generation
 supports node and `expr` expressions, token/node external operands (with
 `Operand.Pattern` / `LiteralPatterns` for `expr` matchers), opt-in
 `defaultRules`, and node/expr/root references;
@@ -350,16 +523,18 @@ declaration is selected directly as a standalone entry point, the generated
 reusable `p.Expr` rule. Both standalone consuming node/root recursion and the rootless
 recursive host slice are specified below. See
 [choice configuration](#choice-configuration) for global options and binding
-overrides. Parser work uses finite LeafKit default limits. This CLI does not yet expose limit flags, streaming
-sessions, error recovery, generated concrete struct types or stable generated
-API compatibility across Prosa revisions.
+overrides. Parser work uses finite LeafKit default limits. Standalone consumers
+can specify [independent limits](#input-scanner-and-parser-limits) and opt into
+[scoped recovery](#structured-diagnostics-and-scoped-recovery). Streaming
+sessions, concrete generated struct types and a stable generated API across
+Prosa revisions remain outside the generator contract.
 
 
 ## Consuming recursion (standalone and rootless host)
 
 Direct and mutual consuming node, `expr`, and root recursion is supported in standalone mode
 (both rooted `language`/`root` entries and rootless `-select` fragments) and
-in rootless host-bound fragments (`node` and `expr`). Recursive rooted host (`language`/`root`)
+in rootless host-bound fragments (`node`, `anyof`, and `expr`). Recursive rooted host (`language`/`root`)
 grammars and parameters or arguments on recursive host cycle members
 produce defining-expression diagnostics before output changes. Existing acyclic
 standalone and host constructors, including parameters, remain supported.
@@ -464,7 +639,8 @@ mutual cycle. `TestRecursiveProgressAndBindings`,
 `TestRecursiveAnalysesTerminate` and `TestGenerateGoRecursivePreservesOutput`
 cover conservative progress, zero-count reachability, changing parameters,
 defining-file diagnostics, termination and last-good-output preservation.
-Left recursion, function evaluation, and downstream host wiring are outside
+Left recursion is limited to [directly recursive lists](#directly-recursive-list-lowering)
+in standalone Go. Function evaluation and downstream host wiring are outside
 this recursion contract.
 
 Regression coverage: `TestRecursiveSharedAlternativesBounded` generates a
@@ -497,3 +673,40 @@ and identical emitted rules, and rejects an incorrect explicit-set list shape.
 `TestSharedTransparentProofsBounded` checks 2,000 captures sharing a 2,000-rule
 transparent chain within a bounded proof campaign, while the distinct-token
 memory regression prevents retaining a graph per operand identity.
+
+## Directly recursive list lowering
+
+`lowerRecursiveLists` recognizes the [two-arm list shape](grammar.md#directly-recursive-lists)
+on resolved standalone expressions. It constructs a private rule body with the
+base followed by zero or more separator/item tails. The ordinary recursion and
+capture checks run over that body, including other cycles reached by the item.
+Host-bound list lowering and other left-recursive shapes are unsupported.
+
+`validateListBoundaries` starts from whole-input EOF at the effective entry.
+It analyzes the parser call graph reachable from that entry. For each reachable
+list separator, the proof builds equations for possible empty successes and
+possible first token takes matching the separator. A prefix fact becomes true
+at most once and propagates along its outgoing dependencies. Sequences
+propagate the check through nullable terms. Alternatives contribute every
+structural arm, and a repeated operand can be followed by another iteration.
+An exact zero count adds no reachable calls. Positive and negative lookahead
+consume no tokens. A quoted parser literal matches by exact token text. A named token
+matcher is tested on the complete separator spelling with the pinned
+ByteScan combinators. If the matcher can produce that spelling in isolation,
+the analysis treats it as an overlap even if another registered matcher could
+win at runtime.
+
+The proof passes the possible continuation through rule references until every
+reachable rule and continuation state has been checked. It treats the implicit
+operator continuations inside `expr` as potentially overlapping. A list use
+whose continuation may take the separator fails generation at that reference.
+These bounds cover the generated selected entry's normal recognition. Optional
+syntax repair and consumer changes to the emitted LeafKit grammar can introduce
+transitions outside that proof.
+
+`TestRecursiveListBoundaries` covers direct and nested shared separators,
+nullable and repeated callers, named-token overlap, and entry overrides.
+`TestGeneratedRecursiveLists` verifies both choice policies against independent
+fields and byte spans, using explicit repetition as a control. Its fixed-split
+control accepts `a,b` with one list item and a caller item, while the equivalent
+unfenced greedy expression loses that reading.

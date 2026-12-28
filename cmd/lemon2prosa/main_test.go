@@ -17,18 +17,30 @@ func TestCLILemonFlagsDefinesEntryAndDeterminism(t *testing.T) {
 	dir := t.TempDir()
 	lemonSrc := `
 %token_type {int}
+%realloc grow_stack
+%free "release_stack"
 %start_symbol entry
+%left LINK.
 
 %ifdef ENABLE_BETA
 %token BETA.
+%token_class active BETA | GAMMA.
 %endif
 
 unused_first ::= ALPHA.
 entry ::= list.
+entry ::= FORM expression.
+entry ::= GROUP nested CLOSE.
+expression ::= expression link expression. [LINK]
+expression ::= VALUE.
+link ::= LINK.
+link ::= LINK MODIFIER.
+nested ::= nested OPEN nested CLOSE.
+nested ::= .
 list ::= list COMMA item(elem_alias). { /* action */ }
 list ::= item.
 %ifdef ENABLE_BETA
-item ::= BETA.
+item ::= active.
 %else
 item ::= ALPHA.
 %endif
@@ -114,6 +126,10 @@ bad_recovery ::= OPEN error CLOSE.
 	}
 	if !report.Compilable || report.EntrySource != "start_symbol" || report.StartSymbol != "entry" {
 		t.Fatalf("unexpected report: %+v", report)
+	}
+	if len(report.LoweredPrecRules) != 1 || report.LoweredPrecRules[0].Rule != "expression" ||
+		!strings.Contains(string(p1), "node nested") {
+		t.Fatalf("missing operator or nested-list lowering: %+v\n%s", report.LoweredPrecRules, p1)
 	}
 	if report.StrippedAliases != 1 || report.StrippedActions != 1 {
 		t.Fatalf("expected 1 alias + 1 action stripped, got aliases=%d actions=%d", report.StrippedAliases, report.StrippedActions)

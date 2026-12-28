@@ -352,7 +352,7 @@ func tokenize(source, input string) ([]p.Token, error) {
 			}
 		}
 		if k == "name" {
-			if strings.Contains(" language version import as class pattern token skip node expr root ", " "+raw+" ") {
+			if strings.Contains(" language version import as class pattern token skip node anyof expr root ", " "+raw+" ") {
 				k = raw
 			} else if raw == "i" && at+1 < len(input) && (input[at+1] == '"' || input[at+1] == '[') {
 				k = "fold"
@@ -445,12 +445,12 @@ func grammar() p.Grammar {
 	rules["expr-more"] = p.Seq(tok(";"), p.Opt(p.Seq(ref("expr-op"), p.Opt(ref("expr-more")))))
 	rules["expr-body"] = makeRule("expr-body", p.Seq(ref("expr-atom"), p.Opt(ref("expr-more"))))
 	var declarations []p.Rule
-	for _, k := range []string{"class", "pattern", "token", "skip", "node", "expr", "root"} {
+	for _, k := range []string{"class", "pattern", "token", "skip", "node", "anyof", "expr", "root"} {
 		mode := "lex-choice"
 		if k == "class" {
 			mode = "class-choice"
 		}
-		if k == "node" || k == "root" {
+		if k == "node" || k == "anyof" || k == "root" {
 			mode = "node-choice"
 		}
 		if k == "expr" {

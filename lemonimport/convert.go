@@ -277,6 +277,35 @@ func Convert(g *Grammar, opts ConvertOptions) (ConvertResult, error) {
 		}
 	}
 
+	// Check nested list bounds before rewriting any of their callers.
+	listGuardCtx := newPureListGuardContext(work, roots)
+	skipExprSet := map[string]bool{}
+	for _, p := range origReachable {
+		arms, expr := classifyLemonExprArms(p, work, pl)
+		sep := repeatedItemSeparator(arms, work, pl)
+		if expr && sep == "" {
+			continue
+		}
+		spec, ok := classifyPureListStruct(work, p)
+		if !ok {
+			if pos, nested := nestedListCall(p); nested {
+				return ConvertResult{}, newSourceError(pos, "cannot lower nested left-recursive list %s without a distinct terminal opener and closer", p.Name)
+			}
+			continue
+		}
+		if expr {
+			if err := checkItemBoundary(work, origReachable, listGuardCtx, p.Name, sep); err != nil {
+				return ConvertResult{}, err
+			}
+		}
+		skipExprSet[p.Name] = true
+		if spec.closer != "" {
+			if err := checkDelimitedList(work, p, spec, origReachable); err != nil {
+				return ConvertResult{}, err
+			}
+		}
+	}
+
 	// Build exact Lemon LALR(1) + action/fallback models per root, failing closed
 	// on any SSCONFLICT, unresolved S/R, or unresolved R/R conflict.
 	lrByRoot := make(map[string]*lrModel, len(roots))
@@ -288,7 +317,13 @@ func Convert(g *Grammar, opts ConvertOptions) (ConvertResult, error) {
 		lrByRoot[r] = lr
 	}
 
-	listGuardCtx := newPureListGuardContext(work, roots)
+	listRules, err := proveNullablePrefixLists(work, origReachable, roots, lrByRoot)
+	if err != nil {
+		return ConvertResult{}, err
+	}
+	for name := range listRules {
+		skipExprSet[name] = true
+	}
 
 	collectRuleLRs := func(ruleName string) []*lrModel {
 		var lrs []*lrModel
@@ -300,21 +335,6 @@ func Convert(g *Grammar, opts ConvertOptions) (ConvertResult, error) {
 		return lrs
 	}
 
-	// Pre-identify pure direct left-recursive list rules without LR conflicts.
-	pureListSet := map[string]bool{}
-	skipExprSet := map[string]bool{}
-	for _, p := range origReachable {
-		// Only classify as pure list when p has NO declared precedence operator mix.
-		if _, isExprCandidate := classifyLemonExprArms(p, work, pl); !isExprCandidate {
-			if _, ok := classifyPureListGuarded(work, p, listGuardCtx, collectRuleLRs(p.Name)); ok {
-				pureListSet[p.Name] = true
-				skipExprSet[p.Name] = true
-			} else if _, isStruct := classifyPureListStruct(p); isStruct {
-				skipExprSet[p.Name] = true
-			}
-		}
-	}
-
 	// Lower Lemon expression precedence rules (`expr`) including %token_class
 	// and split shift-vs-reduce rules.
 	work, exprSpecs, loweredPrec, err := lowerLemonExprRules(work, roots, skipExprSet, lrByRoot)
@@ -324,13 +344,22 @@ func Convert(g *Grammar, opts ConvertOptions) (ConvertResult, error) {
 
 	// Recompute guarded pureListRules in work before non-expr LALR lowering.
 	preListReach, _ := computeClosureWithExprs(work, roots, exprSpecs)
-	listRules := map[string]listSpec{}
 	for _, p := range preListReach {
+		if _, proven := listRules[p.Name]; proven {
+			continue
+		}
 		if _, isExpr := exprSpecs[p.Name]; isExpr {
 			continue
 		}
-		if spec, ok := classifyPureListGuarded(work, p, listGuardCtx, collectRuleLRs(p.Name)); ok {
+		spec, ok, err := classifyPureListGuarded(work, p, listGuardCtx, collectRuleLRs(p.Name))
+		if err != nil {
+			return ConvertResult{}, err
+		}
+		if ok {
 			listRules[p.Name] = spec
+		} else if spec, ok := classifyPureListStruct(work, p); ok && spec.closer != "" {
+			pos := Pos{File: work.Filename, Line: p.Line, Col: p.Col}
+			return ConvertResult{}, newSourceError(pos, "cannot preserve Lemon shifts or reductions for delimited list %s", p.Name)
 		}
 	}
 
@@ -395,7 +424,10 @@ func Convert(g *Grammar, opts ConvertOptions) (ConvertResult, error) {
 
 	first := computeFirstSetsWithExprs(work, reachable, inClosure, nullable, nameMap, exprSpecs)
 	minNonEmpty, maxToks := computeTokenLengths(work, reachable, inClosure, nullable, purelyEmpty, listRules, exprSpecs)
-	greedyOverlaps := detectGreedyOverlaps(work, reachable, inClosure, nullable, purelyEmpty, listRules, first, minNonEmpty, maxToks, nameMap, exprSpecs)
+	greedyOverlaps, err := detectGreedyOverlaps(work, reachable, inClosure, nullable, purelyEmpty, listRules, first, minNonEmpty, maxToks, nameMap, exprSpecs)
+	if err != nil {
+		return ConvertResult{}, err
+	}
 
 	longestListRules := map[string]bool{}
 	expandOptRules := map[string]bool{}
@@ -403,6 +435,11 @@ func Convert(g *Grammar, opts ConvertOptions) (ConvertResult, error) {
 		for _, ov := range greedyOverlaps {
 			switch ov.Kind {
 			case "list":
+				if listRules[ov.Rule].contextualItemEntry {
+					if err := checkContextualListBoundary(ov.Rule, roots, lrByRoot); err != nil {
+						return ConvertResult{}, err
+					}
+				}
 				longestListRules[ov.Rule] = true
 			case "optional":
 				expandOptRules[ov.Rule] = true

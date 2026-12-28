@@ -41,7 +41,8 @@ With Go 1.23 or later, run this command from the repository root.
 go run ./cmd/prosa check -in assignment.prosa
 ```
 
-A successful check exits silently. It validates the grammar itself.
+This example passes silently. A successful check exits with status 0
+and can still print warnings to standard error.
 To read input, [generate a Go parser](docs/generate-go.md). That guide
 uses a [larger grammar](examples/assignments/assignments.prosa) that
 accepts lists such as `x=12,y=x` and calls the first field `name`.
@@ -53,6 +54,12 @@ regenerate the code whenever the rules change.
 
 ## Where to go next
 
+- [Check a grammar](docs/usage.md#validate-grammars) for alternatives that
+  a shared prefix makes unreachable. The warning shows an example input.
+- [Write a recursive list](docs/generate-go.md#generate-a-directly-recursive-list)
+  with a separator that belongs to the list.
+- [Recover a missing field](docs/generate-go.md#report-diagnostics-and-recover-one-field)
+  or [limit scanner and parser work](docs/generate-go.md#bound-generated-scanning-and-parsing).
 - [Reuse part of a grammar](docs/usage.md) by importing a fragment or
   selecting a rule for a host application.
 - [Generate lexical matchers](docs/generate-go.md) with `-lexical-only`

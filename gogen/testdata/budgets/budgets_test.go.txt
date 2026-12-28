@@ -1,0 +1,155 @@
+package budgets
+
+import (
+	"errors"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+
+	scan "github.com/xiam/bytescan"
+	p "github.com/xiam/leafkit/parser"
+)
+
+// Existing signatures and positional option literals remain usable.
+var (
+	_ func(io.RuneReader) *scan.Scanner                       = Lexer
+	_ func(string, string) ([]p.Token, error)                 = Tokens
+	_ func(string, string) (*Node, error)                     = Parse
+	_ func(string, string, ParseOptions) (ParseResult, error) = ParseWithDiagnostics
+	_                                                         = ParseOptions{nil, p.Limits{}}
+)
+
+func requireLimit(t *testing.T, err error, stage LimitStage) {
+	t.Helper()
+	var limit *LimitError
+	if !errors.Is(err, p.ErrLimit) || !errors.As(err, &limit) || limit.Stage != stage {
+		t.Fatalf("error = %v, want %s budget exhaustion", err, stage)
+	}
+}
+
+func TestSourceAndScannerBudgets(t *testing.T) {
+	input := "éé"
+	limits := ScanLimits{MaxInputBytes: 4, MaxTokenBytes: 4}
+	tokens, err := TokensWithLimits("fixture", input, limits)
+	if err != nil || len(tokens) != 1 || tokens[0].Text != input || tokens[0].Span.End != 4 {
+		t.Fatalf("tokens = %+v, %v", tokens, err)
+	}
+	result, err := ParseWithDiagnosticsAndScanLimits("fixture", input, ParseOptions{}, limits)
+	if err != nil || result.Root == nil || len(result.Diagnostics) != 0 {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+	limits.MaxTokenBytes = 3
+	for _, text := range []string{input, "x" + input, "x    "} {
+		tokens, err := TokensWithLimits("fixture", text, ScanLimits{MaxTokenBytes: 3})
+		requireLimit(t, err, LimitScanner)
+		if tokens != nil || !errors.Is(err, scan.ErrTokenTooLarge) {
+			t.Fatalf("document %q yielded %+v, %v", text, tokens, err)
+		}
+	}
+	result, err = ParseWithDiagnosticsAndScanLimits("fixture", input, ParseOptions{}, limits)
+	requireLimit(t, err, LimitScanner)
+	if result.Root != nil || len(result.Diagnostics) != 0 || !errors.Is(err, scan.ErrTokenTooLarge) {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+
+	// Invalid UTF-8 would produce a lexical diagnostic if inspected first.
+	limits = ScanLimits{MaxInputBytes: 3, MaxTokenBytes: 1}
+	result, err = ParseWithDiagnosticsAndScanLimits("fixture", "éé\xff", ParseOptions{}, limits)
+	requireLimit(t, err, LimitInput)
+	if result.Root != nil || len(result.Diagnostics) != 0 || errors.Is(err, scan.ErrTokenTooLarge) {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+	tokens, err = TokensWithLimits("fixture", "éé\xff", limits)
+	requireLimit(t, err, LimitInput)
+	if tokens != nil {
+		t.Fatalf("tokens = %+v, want none", tokens)
+	}
+}
+
+func TestParserBudgetsAndDefaultBehavior(t *testing.T) {
+	input := strings.Repeat("x", 32)
+	limits := ScanLimits{MaxInputBytes: 32, MaxTokenBytes: 1}
+	for _, budget := range []p.Limits{{Steps: 8}, {RetainedBytes: 8}} {
+		result, err := ParseWithDiagnosticsAndScanLimits("fixture", input, ParseOptions{Limits: budget}, limits)
+		requireLimit(t, err, LimitParser)
+		if result.Root != nil || len(result.Diagnostics) != 0 || errors.Is(err, scan.ErrTokenTooLarge) {
+			t.Fatalf("budget %+v yielded %+v, %v", budget, result, err)
+		}
+	}
+	strict, err := Parse("fixture", input)
+	if err != nil || strict == nil {
+		t.Fatalf("strict result = %+v, %v", strict, err)
+	}
+	result, err := ParseWithDiagnosticsAndScanLimits("fixture", input, ParseOptions{
+		Limits: p.Limits{Steps: 4096, RetainedBytes: 32},
+	}, limits)
+	if err != nil || !sameRoot(strict, result.Root) || len(result.Diagnostics) != 0 {
+		t.Fatalf("bounded result differs from strict parse: %+v, %v", result, err)
+	}
+	result, err = ParseWithDiagnostics("fixture", input, ParseOptions{})
+	if err != nil || !sameRoot(strict, result.Root) || len(result.Diagnostics) != 0 {
+		t.Fatalf("default diagnostic result differs from strict parse: %+v, %v", result, err)
+	}
+	result, err = ParseWithDiagnosticsAndScanLimits("fixture", "x", ParseOptions{}, limits)
+	if err != nil || result.Root != nil || len(result.Diagnostics) != 1 || result.Diagnostics[0].Kind != DiagnosticSyntax {
+		t.Fatalf("syntax rejection = %+v, %v", result, err)
+	}
+}
+
+func TestScannerBudgetAfterCommittedTokens(t *testing.T) {
+	for _, input := range []string{"xxxé", "xxx  "} {
+		t.Run(input, func(t *testing.T) {
+			limits := ScanLimits{MaxTokenBytes: 1}
+			tokens, err := TokensWithLimits("fixture", input, limits)
+			requireLimit(t, err, LimitScanner)
+			if tokens != nil || !errors.Is(err, scan.ErrTokenTooLarge) {
+				t.Fatalf("tokens = %+v, %v", tokens, err)
+			}
+			result, err := ParseWithDiagnosticsAndScanLimits("fixture", input, ParseOptions{}, limits)
+			requireLimit(t, err, LimitScanner)
+			if result.Root != nil || len(result.Diagnostics) != 0 || !errors.Is(err, scan.ErrTokenTooLarge) {
+				t.Fatalf("result = %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestScannerBudgetCountsTentativeMatches(t *testing.T) {
+	input := "xxxabbb"
+	tokens, err := TokensWithLimits("fixture", input, ScanLimits{MaxTokenBytes: 3})
+	requireLimit(t, err, LimitScanner)
+	if tokens != nil || !errors.Is(err, scan.ErrTokenTooLarge) {
+		t.Fatalf("tokens = %+v, %v", tokens, err)
+	}
+	// The longer candidate needs four bytes to settle, even though it never
+	// matches and the chosen Prefix token occupies only one byte.
+	tokens, err = TokensWithLimits("fixture", input, ScanLimits{MaxTokenBytes: 4})
+	if err != nil || len(tokens) != 7 || tokens[3].Kind != "Prefix" || tokens[3].Text != "a" {
+		t.Fatalf("tokens with sufficient budget = %+v, %v", tokens, err)
+	}
+}
+
+func sameRoot(a, b *Node) bool {
+	return b != nil && a.Info().Kind == b.Info().Kind && a.Info().Span == b.Info().Span &&
+		reflect.DeepEqual(a.Tokens, b.Tokens) && reflect.DeepEqual(a.Fields, b.Fields)
+}
+
+func TestInvalidBudgets(t *testing.T) {
+	for _, limits := range []ScanLimits{{MaxInputBytes: -1}, {MaxTokenBytes: -1}} {
+		_, err := TokensWithLimits("fixture", "\xff", limits)
+		if !errors.Is(err, p.ErrGrammar) || errors.Is(err, p.ErrLimit) {
+			t.Fatalf("negative scan limit = %v", err)
+		}
+		result, err := ParseWithDiagnosticsAndScanLimits("fixture", "\xff", ParseOptions{}, limits)
+		if !errors.Is(err, p.ErrGrammar) || errors.Is(err, p.ErrLimit) || result.Root != nil || len(result.Diagnostics) != 0 {
+			t.Fatalf("negative scan limit = %+v, %v", result, err)
+		}
+	}
+	for _, budget := range []p.Limits{{Steps: -1}, {RetainedBytes: -1}} {
+		result, err := ParseWithDiagnosticsAndScanLimits("fixture", "\xff", ParseOptions{Limits: budget}, ScanLimits{})
+		if !errors.Is(err, p.ErrGrammar) || errors.Is(err, p.ErrLimit) || result.Root != nil || len(result.Diagnostics) != 0 {
+			t.Fatalf("negative parser limit = %+v, %v", result, err)
+		}
+	}
+}

@@ -19,6 +19,7 @@ const (
 	tokLBrack    // [
 	tokRBrack    // ]
 	tokCodeBlock // { ... }
+	tokQuoted    // "..."
 )
 
 type lexToken struct {
@@ -355,6 +356,16 @@ func lexAndPreprocess(file, src string, defines map[string]bool) ([]lexToken, er
 			}
 			out = append(out, lexToken{kind: tokCodeBlock, text: inner, pos: blockPos})
 			continue
+		case c == '"':
+			lx.advance()
+			for !lx.eof() && lx.peek() != '"' && lx.peek() != '\n' {
+				lx.advance()
+			}
+			if lx.eof() || lx.peek() != '"' {
+				return nil, newSourceError(pos, "unterminated quoted Lemon declaration argument")
+			}
+			lx.advance()
+			kind = tokQuoted
 		case c == ':' && lx.peekAt(1) == ':' && lx.peekAt(2) == '=':
 			lx.pos += 3
 			kind = tokArrow

@@ -1,0 +1,15 @@
+class Digit = 0-9
+token DigitToken = Digit
+token Word = [a-z]+
+token Plus = "+"
+token End = "!"
+token Open = "("
+token Close = ")"
+node Sequence = Word->name "+" DigitToken->digit
+node Exact = (DigitToken->digits){2} End
+node Optional = Open Close? End
+node Factored = Word->name ("=" Word->value | Open Close)
+node Tie = Word->earlier | Word->later
+node Overlap = ("==" | "=") Word->name
+node ShortOrLong = (Word->short | Word->long Open) Open Close
+node OptionalSequence = (Open Close)? End

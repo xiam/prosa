@@ -1836,3 +1836,655 @@ seq ::= ID.
 		}
 	})
 }
+
+func TestLemonAllocatorAndTokenClassSyntax(t *testing.T) {
+	const src = `%realloc grow_stack
+%free {release_stack}
+%left THIRD.
+%right SECOND.
+%token_class op SECOND | THIRD FIRST.
+start ::= expr.
+expr ::= expr op expr.
+expr ::= ATOM.
+`
+	g, err := ParseWithOptions(src, ParseOptions{Filename: "metadata.y"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []DirectiveRef{
+		{Name: "%realloc", Symbol: "grow_stack", Line: 1, Col: 1},
+		{Name: "%free", Symbol: "release_stack", Line: 2, Col: 1},
+	}; !slices.Equal(g.Directives, want) {
+		t.Fatalf("directives = %+v, want %+v", g.Directives, want)
+	}
+	if want := []string{"SECOND", "THIRD", "FIRST"}; !slices.Equal(g.TokenClasses[0].Members, want) {
+		t.Fatalf("class members = %v, want %v", g.TokenClasses[0].Members, want)
+	}
+	_, _, prec, _ := lemonRulePrec(g, buildPrecLookup(g), g.ByName["expr"].Alternatives[0])
+	if prec != "SECOND" {
+		t.Fatalf("rule precedence = %q, want SECOND", prec)
+	}
+	for _, tc := range []struct{ input, want string }{
+		{"%realloc {}", ":1:10: %realloc braced argument must be a valid identifier"},
+		{"%free 12", ":1:1: %free expects a bare, braced, or quoted identifier"},
+		{`%free "two words"`, ":1:7: %free quoted argument must be a valid identifier"},
+		{`%free "open`, ":1:7: unterminated quoted Lemon declaration argument"},
+		{"%free release.", ":1:14: unexpected '.' after %free release"},
+		{"%token_class group | FIRST.", ":1:20: expected terminal or '.'"},
+		{"%token_class group FIRST || SECOND.", ":1:27: expected terminal after '|'"},
+		{"%token_class group FIRST | .", ":1:28: expected terminal after '|'"},
+		{"%unknown release", ":1:1: unsupported Lemon directive %unknown"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			_, err := ParseWithOptions(tc.input+"\nstart ::= ATOM.\n", ParseOptions{Filename: "metadata.y"})
+			if err == nil || !strings.Contains(err.Error(), "metadata.y"+tc.want) {
+				t.Fatalf("got %v, want metadata.y%s", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLemonDelimitedListRecursion(t *testing.T) {
+	const rules = `start ::= BEGIN items CLOSE.
+items ::= items OPEN items CLOSE.
+`
+	t.Run("consuming-base", func(t *testing.T) {
+		verifyGeneratedRecognition(t, rules+"items ::= ITEM.\n", ConvertOptions{},
+			[][]string{
+				{"BEGIN", "ITEM", "CLOSE"},
+				{"BEGIN", "ITEM", "OPEN", "ITEM", "OPEN", "ITEM", "CLOSE", "CLOSE", "CLOSE"},
+			},
+			[][]string{
+				{"BEGIN", "CLOSE"},
+				{"BEGIN", "ITEM", "OPEN", "CLOSE", "CLOSE"},
+				{"BEGIN", "ITEM", "OPEN", "ITEM", "CLOSE"},
+				{"BEGIN", "ITEM", "CLOSE", "CLOSE"},
+			})
+	})
+	t.Run("nullable-base", func(t *testing.T) {
+		verifyGeneratedRecognition(t, rules+"items ::= .\nitems ::= items ITEM|OTHER.\n", ConvertOptions{},
+			[][]string{
+				{"BEGIN", "CLOSE"},
+				{"BEGIN", "OPEN", "CLOSE", "CLOSE"},
+				{"BEGIN", "OPEN", "OPEN", "CLOSE", "CLOSE", "OPEN", "OTHER", "CLOSE", "CLOSE"},
+				{"BEGIN", "ITEM", "OPEN", "OTHER", "CLOSE", "ITEM", "CLOSE"},
+			},
+			[][]string{
+				{"BEGIN"},
+				{"BEGIN", "OPEN", "CLOSE"},
+				{"BEGIN", "OPEN", "CLOSE", "CLOSE", "CLOSE"},
+				{"BEGIN", "OPEN", "OPEN", "CLOSE", "CLOSE"},
+			})
+	})
+	t.Run("nested-tree", func(t *testing.T) {
+		res, err := parseAndConvert(rules+"items ::= .\nitems ::= items ITEM.\n", ConvertOptions{ChoicePolicy: "first"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := res.Report.Roots[0]
+		harness := exprTreeHarness(root, "ITEM") + `
+func TestNestedChildren(t *testing.T) {
+	var input [][2]string
+	for _, kind := range strings.Fields("BEGIN OPEN OPEN CLOSE CLOSE OPEN ITEM CLOSE CLOSE") {
+		input = append(input, [2]string{kind, kind})
+	}
+	n, err := parseSeq(t, input...)
+	if err != nil { t.Fatal(err) }
+	if len(n.children) != 1 { t.Fatalf("expected one outer list, got %d children", len(n.children)) }
+	outer := n.children[0]
+	if len(outer.children) != 2 { t.Fatalf("expected two nonempty inner lists, got %d", len(outer.children)) }
+	for i, want := range []string{"OPEN CLOSE", "ITEM"} {
+		child := outer.children[i]
+		var kinds []string
+		for _, tok := range child.tokens { kinds = append(kinds, string(tok.Kind)) }
+		if got := strings.Join(kinds, " "); got != want || len(child.children) != 0 {
+			t.Fatalf("child %d: tokens %q, %d children; want %q and no children", i, got, len(child.children), want)
+		}
+	}
+}
+`
+		runGeneratedGoTest(t, "exprtest", res.Prosa, root, res.Report.ExternalTokens, res.Report.ChoicePolicy, harness)
+	})
+	t.Run("overlapping-caller", func(t *testing.T) {
+		const src = `start ::= BEGIN items OPEN ITEM CLOSE.
+items ::= items OPEN items CLOSE.
+items ::= ITEM.
+`
+		_, err := parseAndConvert(src, ConvertOptions{})
+		if err == nil || !strings.Contains(err.Error(), "test.y:1:17: delimited list items requires caller start to continue with closing token CLOSE") {
+			t.Fatalf("expected a source diagnostic for tail ownership, got %v", err)
+		}
+	})
+}
+
+func TestLemonNonterminalInfixOperators(t *testing.T) {
+	t.Run("singleton-explicit-override", func(t *testing.T) {
+		const src = `%left LINK.
+%left MID.
+%left TIGHT.
+%right NEG.
+start ::= expr.
+expr ::= expr op expr. [TIGHT]
+expr ::= expr MID expr.
+expr ::= NEG expr.
+expr ::= ATOM.
+op ::= LINK.
+`
+		res, err := parseAndConvert(src, ConvertOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		harness := exprTreeHarness(res.Report.Roots[0], "ATOM") + `
+func TestGrouping(t *testing.T) {
+	n, err := parseSeq(t, [2]string{"ATOM", "a"}, [2]string{"LINK", "LINK"},
+		[2]string{"NEG", "NEG"}, [2]string{"ATOM", "b"})
+	if err != nil { t.Fatal(err) }
+	if got := showExpr(n); got != "LINK(a, NEG(b))" { t.Fatalf("unexpected grouping %s", got) }
+	for _, tc := range []struct {
+		operators [2]string
+		want string
+	}{
+		{[2]string{"LINK", "MID"}, "MID(LINK(a, b), c)"},
+		{[2]string{"MID", "LINK"}, "LINK(MID(a, b), c)"},
+	} {
+		n, err := parseSeq(t, [2]string{"ATOM", "a"}, [2]string{tc.operators[0], tc.operators[0]},
+			[2]string{"ATOM", "b"}, [2]string{tc.operators[1], tc.operators[1]}, [2]string{"ATOM", "c"})
+		if err != nil { t.Fatal(err) }
+		if got := showExpr(n); got != tc.want { t.Fatalf("got %s, want %s", got, tc.want) }
+	}
+}
+`
+		runGeneratedGoTest(t, "exprtest", res.Prosa, res.Report.Roots[0], res.Report.ExternalTokens, res.Report.ChoicePolicy, harness)
+	})
+
+	t.Run("shared-prefix-with-suffix-and-fallback", func(t *testing.T) {
+		const src = `%left LOW.
+%left JOIN JOIN2.
+%right HIGH.
+%left SUFFIX.
+%fallback ATOM JOIN.
+%token_class lead JOIN|JOIN2.
+start ::= expr.
+expr ::= expr LOW expr.
+expr ::= expr op expr. [JOIN]
+expr ::= expr op expr SUFFIX expr. [JOIN]
+expr ::= expr HIGH expr.
+expr ::= ATOM.
+op ::= lead.
+op ::= lead DETAIL.
+`
+		const grouping = `
+func showAliasExpr(n *astNode) string {
+	if len(n.fieldTok["operator"]) != 0 && len(n.fields["left"]) == 1 {
+		op := n.fieldTok["operator"][0].Text
+		left := showAliasExpr(n.fields["left"][0])
+		if rhs := n.fields["right"]; len(rhs) == 1 {
+			return fmt.Sprintf("%s(%s, %s)", op, left, showAliasExpr(rhs[0]))
+		}
+		if operands := n.fields["suffix"]; len(operands) != 0 {
+			parts := []string{left}
+			for _, tok := range n.fieldTok["suffix"] {
+				if tok.Kind == "DETAIL" && tok.Span.Start < operands[0].tokens[0].Span.Start {
+					op += "+DETAIL"
+				}
+				if tok.Kind == "SUFFIX" && len(operands) == 2 &&
+					tok.Span.Start >= operands[0].tokens[len(operands[0].tokens)-1].Span.End &&
+					tok.Span.End <= operands[1].tokens[0].Span.Start {
+					op += "+SUFFIX"
+				}
+			}
+			for _, operand := range operands { parts = append(parts, showAliasExpr(operand)) }
+			return fmt.Sprintf("%s(%s)", op, strings.Join(parts, ", "))
+		}
+	}
+	if len(n.children) == 1 { return showAliasExpr(n.children[0]) }
+	return showExpr(n)
+}
+func TestGrouping(t *testing.T) {
+	for _, tc := range []struct { input, want string }{
+		{"a JOIN b", "JOIN(a, b)"},
+		{"a JOIN DETAIL b", "JOIN+DETAIL(a, b)"},
+		{"a JOIN2 DETAIL b", "JOIN2+DETAIL(a, b)"},
+		{"a JOIN b JOIN c", "JOIN(JOIN(a, b), c)"},
+		{"a LOW b JOIN c HIGH d", "LOW(a, JOIN(b, HIGH(c, d)))"},
+		{"a HIGH b JOIN c LOW d", "LOW(JOIN(HIGH(a, b), c), d)"},
+		{"a JOIN b SUFFIX c", "JOIN+SUFFIX(a, b, c)"},
+		{"a JOIN DETAIL b HIGH c SUFFIX d HIGH e LOW f", "LOW(JOIN+DETAIL+SUFFIX(a, HIGH(b, c), HIGH(d, e)), f)"},
+		{"a JOIN DETAIL b SUFFIX c JOIN d", "JOIN(JOIN+DETAIL+SUFFIX(a, b, c), d)"},
+		{"JOIN JOIN JOIN", "JOIN(JOIN, JOIN)"},
+		{"a HIGH b HIGH c JOIN d", "JOIN(HIGH(a, HIGH(b, c)), d)"},
+		{"a JOIN DETAIL", ""},
+		{"a JOIN DETAIL b SUFFIX", ""},
+		{"a JOIN b SUFFIX c SUFFIX d", ""},
+	} {
+		var tokens [][2]string
+		for _, s := range strings.Fields(tc.input) {
+			kind := s
+			if len(s) == 1 { kind = "ATOM" }
+			tokens = append(tokens, [2]string{kind, s})
+		}
+		n, err := parseSeq(t, tokens...)
+		if tc.want == "" {
+			if err == nil { t.Errorf("%s accepted an incomplete or unexpected tail", tc.input) }
+			continue
+		}
+		if err != nil { t.Errorf("%s: %v", tc.input, err); continue }
+		if got := showAliasExpr(n); got != tc.want {
+			t.Errorf("%s: got %s, want %s", tc.input, got, tc.want)
+		}
+	}
+}
+`
+		for _, policy := range []string{"first", "longest"} {
+			t.Run(policy, func(t *testing.T) {
+				res, err := parseAndConvert(src, ConvertOptions{ChoicePolicy: policy})
+				if err != nil {
+					t.Fatal(err)
+				}
+				root := res.Report.Roots[0]
+				runGeneratedGoTest(t, "exprtest", res.Prosa, root, res.Report.ExternalTokens, policy,
+					exprTreeHarness(root, "ATOM")+grouping)
+			})
+		}
+	})
+
+	t.Run("overlapping-operator-caller", func(t *testing.T) {
+		const src = `%left JOIN.
+start ::= wrapper JOIN STOP.
+wrapper ::= expr. [JOIN]
+expr ::= expr op expr. [JOIN]
+expr ::= ATOM.
+op ::= JOIN.
+`
+		_, err := parseAndConvert(src, ConvertOptions{})
+		if err == nil || !strings.Contains(err.Error(), "test.y:2:1: caller start of expr expr overlaps nonterminal infix operator lead JOIN") {
+			t.Fatalf("expected a source diagnostic for caller overlap, got %v", err)
+		}
+	})
+
+	t.Run("unsupported-shape", func(t *testing.T) {
+		const src = `%left JOIN.
+start ::= expr.
+expr ::= expr op expr. [JOIN]
+expr ::= ATOM.
+op ::= JOIN DETAIL EXTRA.
+`
+		_, err := parseAndConvert(src, ConvertOptions{})
+		if err == nil || !strings.Contains(err.Error(), "test.y:5:1: nonterminal infix operator op requires one- or two-terminal helper alternatives") {
+			t.Fatalf("expected a source diagnostic for the unsupported helper, got %v", err)
+		}
+	})
+}
+
+func TestLemonItemPrecedence(t *testing.T) {
+	const prec = "%left EQ.\n"
+	const list = `input ::= items.
+items ::= items COMMA NAME EQ VALUE.
+items ::= NAME EQ VALUE.
+`
+	const factored = `input ::= items.
+items ::= items COMMA pair.
+items ::= pair.
+pair ::= NAME EQ VALUE.
+`
+	opts := ConvertOptions{Roots: []string{"input"}}
+	accept := [][]string{{"NAME", "EQ", "VALUE"}, {"NAME", "EQ", "VALUE", "COMMA", "NAME", "EQ", "VALUE"}}
+	reject := [][]string{{}, {"NAME", "EQ"}, {"NAME", "EQ", "VALUE", "COMMA"}, {"NAME", "EQ", "VALUE", "COMMA", "NAME", "EQ"}}
+	for _, tc := range []struct{ name, src string }{
+		{"inline", prec + list}, {"no-prec", list}, {"factored", prec + factored},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verifyGeneratedRecognition(t, tc.src, opts, accept, reject)
+		})
+	}
+	t.Run("deterministic", func(t *testing.T) {
+		convert := func() (string, []byte) {
+			res, err := parseAndConvert(prec+list, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Report.LoweredPrecRules) != 0 {
+				t.Fatal("unexpected expression lowering")
+			}
+			b, err := GenerateTokenBindings(res.Report.ExternalTokens, res.Report.ChoicePolicy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.Prosa, b
+		}
+		a, b := convert()
+		c, d := convert()
+		if a != c || !bytes.Equal(b, d) {
+			t.Fatal("fragment or bindings changed across conversions")
+		}
+	})
+	t.Run("mixed", func(t *testing.T) {
+		verifyGeneratedRecognition(t, prec+list+`items ::= items COMMA LP names RP EQ VALUE.
+items ::= LP names RP EQ VALUE.
+names ::= names COMMA NAME.
+names ::= NAME.
+`, opts, [][]string{{"NAME", "EQ", "VALUE", "COMMA", "LP", "NAME", "COMMA", "NAME", "RP", "EQ", "VALUE"}, {"LP", "NAME", "RP", "EQ", "VALUE", "COMMA", "NAME", "EQ", "VALUE"}},
+			[][]string{{"LP", "RP", "EQ", "VALUE"}, {"LP", "NAME", "COMMA", "RP", "EQ", "VALUE"}})
+	})
+	t.Run("unmatched-tail", func(t *testing.T) {
+		_, err := parseAndConvert(prec+strings.Replace(list, "COMMA NAME", "COMMA OTHER", 1), opts)
+		if err == nil || !strings.Contains(err.Error(), "postfix operator COMMA") {
+			t.Fatalf("expected postfix diagnostic, got %v", err)
+		}
+	})
+	for _, tc := range []struct{ name, caller string }{
+		{"caller-overlap", "input ::= items COMMA NAME EQ VALUE."},
+		{"inherited-overlap", "input ::= wrapper COMMA NAME EQ VALUE.\nwrapper ::= items."},
+		{"class-overlap", "%token_class boundary COMMA BAR.\ninput ::= items boundary NAME EQ VALUE."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseAndConvert(prec+strings.Replace(list, "input ::= items.", tc.caller, 1), opts)
+			if err == nil || !strings.Contains(err.Error(), "can consume separator COMMA") {
+				t.Fatalf("expected boundary diagnostic, got %v", err)
+			}
+		})
+	}
+	t.Run("operator-head", func(t *testing.T) {
+		res, err := parseAndConvert("%left COMMA.\n"+prec+list, opts)
+		if err != nil || len(res.Report.LoweredPrecRules) != 1 {
+			t.Fatalf("expected postfix expression, got %+v, %v", res.Report.LoweredPrecRules, err)
+		}
+	})
+}
+
+func TestMandatoryInfixSuffix(t *testing.T) {
+	const src = `%left AND.
+%right NOT.
+%left BETWEEN.
+input ::= expr.
+expr ::= ID.
+expr ::= expr AND expr.
+op ::= BETWEEN.
+op ::= NOT BETWEEN.
+expr ::= expr op expr AND expr. [BETWEEN]
+`
+	const grouping = `
+func render(n *astNode) string {
+	if len(n.fieldTok["operator"]) == 0 {
+		if len(n.children) == 1 {
+			return render(n.children[0])
+		}
+		return showExpr(n)
+	}
+	op := n.fieldTok["operator"][0].Text
+	left := render(n.fields["left"][0])
+	if rhs := n.fields["right"]; len(rhs) == 1 {
+		return fmt.Sprintf("%s(%s,%s)", op, left, render(rhs[0]))
+	}
+	bounds := n.fields["suffix"]
+	if len(bounds) == 1 {
+		return fmt.Sprintf("%s(%s,%s)", op, left, render(bounds[0]))
+	}
+	if len(bounds) != 2 {
+		return "bad bounds"
+	}
+	if op == "NOT" && len(n.fieldTok["suffix"]) > 0 && n.fieldTok["suffix"][0].Kind == "BETWEEN" {
+		op = "NOT_BETWEEN"
+	}
+	return fmt.Sprintf("%s(%s,%s,%s)", op, left, render(bounds[0]), render(bounds[1]))
+}
+func TestGrouping(t *testing.T) {
+	type example struct{ input, want string }
+	cases := []example{
+		{"a AND b", "AND(a,b)"},
+		{"a AND b AND c", "AND(AND(a,b),c)"},
+		{"a BETWEEN b AND c AND d", "AND(BETWEEN(a,b,c),d)"},
+		{"a NOT BETWEEN b AND c", "NOT_BETWEEN(a,b,c)"},
+		{"a AND b NOT BETWEEN c AND d", "AND(a,NOT_BETWEEN(b,c,d))"},
+		{"a BETWEEN b BETWEEN c AND d AND e", "BETWEEN(a,BETWEEN(b,c,d),e)"},
+		{"a BETWEEN b NOT BETWEEN c AND d AND e", "BETWEEN(a,NOT_BETWEEN(b,c,d),e)"},
+		{"a BETWEEN b AND c NOT BETWEEN d AND e", "NOT_BETWEEN(BETWEEN(a,b,c),d,e)"},
+		{"a BETWEEN", ""}, {"a BETWEEN b", ""}, {"a BETWEEN AND c", ""}, {"a BETWEEN b AND", ""},
+		{"a BETWEEN b c", ""}, {"a NOT", ""}, {"a NOT b AND c", ""}, {"a NOT BETWEEN b AND", ""},
+	}
+	if withMid {
+		cases = append(cases, example{"a MID b NOT BETWEEN c AND d MID e", "MID(NOT_BETWEEN(MID(a,b),c,d),e)"},
+			example{"a MID b MID c", ""}, example{"a MID b BETWEEN c AND d MID e", ""})
+	}
+	for _, tc := range cases {
+		var tokens [][2]string
+		for _, s := range strings.Fields(tc.input) {
+			kind := s
+			if len(s) == 1 {
+				kind = "ID"
+			}
+			tokens = append(tokens, [2]string{kind, s})
+		}
+		n, err := parseSeq(t, tokens...)
+		if tc.want == "" {
+			if err == nil {
+				t.Errorf("accepted %s", tc.input)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.input, err)
+			continue
+		}
+		if got := render(n); got != tc.want {
+			t.Errorf("%s: got %s, want %s", tc.input, got, tc.want)
+		}
+	}
+}
+`
+	for _, policy := range []string{"first", "longest"} {
+		t.Run(policy, func(t *testing.T) {
+			convert := func() (ConvertResult, []byte) {
+				res, err := parseAndConvert(src, ConvertOptions{ChoicePolicy: policy})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bindings, err := GenerateTokenBindings(res.Report.ExternalTokens, policy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res, bindings
+			}
+			a, b := convert()
+			c, d := convert()
+			if a.Prosa != c.Prosa || !bytes.Equal(b, d) {
+				t.Fatal("nondeterministic fragment or bindings")
+			}
+			root := a.Report.Roots[0]
+			runGeneratedGoTest(t, "exprtest", a.Prosa, root, a.Report.ExternalTokens, policy, exprTreeHarness(root, "ID")+grouping+"\nconst withMid = false\n")
+
+			t.Run("nonassoc-across-helper", func(t *testing.T) {
+				grammar := strings.Replace(src, "%left BETWEEN.", "%nonassoc MID.\n%left BETWEEN.\n%left HIGH.", 1) + "expr ::= expr MID expr.\nexpr ::= expr HIGH expr.\n"
+				res, err := parseAndConvert(grammar, ConvertOptions{ChoicePolicy: policy})
+				if err != nil {
+					t.Fatal(err)
+				}
+				runGeneratedGoTest(t, "exprtest", res.Prosa, root, res.Report.ExternalTokens, policy, exprTreeHarness(root, "ID")+grouping+"\nconst withMid = true\n")
+			})
+		})
+	}
+	t.Run("adjacent-tiers", func(t *testing.T) {
+		grammar := "%left LOW.\n" + src + "%left HIGH.\nexpr ::= expr LOW expr.\nexpr ::= expr HIGH expr.\n"
+		verifyGeneratedRecognition(t, grammar, ConvertOptions{},
+			[][]string{{"ID", "LOW", "ID", "BETWEEN", "ID", "HIGH", "ID", "AND", "ID", "HIGH", "ID"}},
+			[][]string{{"ID", "BETWEEN", "ID", "LOW", "ID", "AND", "ID"}})
+	})
+	t.Run("dedicated", func(t *testing.T) {
+		simple := strings.Replace(src, "expr ::= expr AND expr.\n", "", 1)
+		simple = strings.Replace(simple, "op ::= NOT BETWEEN.\n", "", 1)
+		verifyGeneratedRecognition(t, simple, ConvertOptions{}, [][]string{{"ID", "BETWEEN", "ID", "AND", "ID"}}, [][]string{{"ID", "BETWEEN", "ID"}, {"ID", "AND", "ID"}})
+	})
+	for _, tc := range []struct{ name, grammar, diagnostic string }{
+		{"right", strings.Replace(src, "%left AND", "%right AND", 1), "lower-precedence"},
+		{"higher", strings.Replace(src, "%left AND.\n", "", 1) + "%left AND.\n", "lower-precedence"},
+		{"fallback", "%fallback ID AND.\n" + src, "cannot participate"},
+		{"caller", strings.Replace(src, "input ::= expr.", "input ::= expr AND END.", 1), "outside its operator suffix"},
+		{"weak-helper", "%left WEAK.\n" + src + "op ::= WEAK.\n", "must bind above"},
+		{"weak-postfix", "%left WEAK.\n" + src + "expr ::= expr WEAK.\n", "conflicts with shared"},
+		{"peer", strings.Replace(src, "%left AND.", "%left AND PEER.", 1) + "expr ::= expr PEER expr.\n", "conflicts with shared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseAndConvert(tc.grammar, ConvertOptions{})
+			if err == nil || !strings.HasPrefix(err.Error(), "test.y:") || !strings.Contains(err.Error(), tc.diagnostic) {
+				t.Fatalf("expected source error for %s, got %v", tc.diagnostic, err)
+			}
+		})
+	}
+}
+
+func TestAliasCallerFallback(t *testing.T) {
+	const src = `%fallback ID JOIN.
+%left JOIN.
+input ::= expr alias.
+alias ::= ID.
+alias ::= .
+expr ::= ID.
+expr ::= expr op expr. [JOIN]
+op ::= JOIN.
+`
+	const checks = `
+func TestRoles(t *testing.T) {
+	for _, tc := range []struct{ input, expr, alias string }{
+		{"ID", "ID", ""}, {"JOIN", "JOIN", ""}, {"ID ID", "ID", "ID"},
+		{"ID JOIN ID", "JOIN(ID, ID)", ""},
+		{"ID JOIN JOIN", "JOIN(ID, JOIN)", ""},
+		{"ID JOIN ID ID", "JOIN(ID, ID)", "ID"},
+		{"ID JOIN ID JOIN ID", "JOIN(JOIN(ID, ID), ID)", ""},
+		{"ID JOIN", "", ""}, {"ID JOIN ID JOIN", "", ""}, {"ID ID ID", "", ""},
+	} {
+		var toks [][2]string
+		for _, k := range strings.Fields(tc.input) {
+			toks = append(toks, [2]string{k, k})
+		}
+		n, err := parseSeq(t, toks...)
+		if tc.expr == "" {
+			if err == nil {
+				t.Errorf("accepted %s", tc.input)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.input, err)
+			continue
+		}
+		if len(n.fieldTok[""]) != len(toks) || len(n.children) == 0 {
+			t.Fatalf("%s: incomplete root %+v", tc.input, n)
+		}
+		got := showExpr(n.children[0])
+		var alias string
+		if len(n.children) == 2 {
+			alias = showExpr(n.children[1])
+		}
+		if got != tc.expr || alias != tc.alias || len(n.children) > 2 {
+			t.Errorf("%s: got expr %q alias %q, want %q %q", tc.input, got, alias, tc.expr, tc.alias)
+		}
+	}
+}
+`
+	nullable := strings.Replace(src, "expr alias.", "expr marker alias.", 1) + "marker ::= .\n"
+	chained := strings.Replace(src, "%fallback ID JOIN.", "%fallback ID SECOND.\n%fallback SECOND JOIN.", 1)
+	chained = strings.Replace(chained, "%left JOIN.", "%left JOIN SECOND.", 1) + "op ::= SECOND.\n"
+	for _, tc := range []struct{ name, grammar string }{
+		{"direct", src}, {"nullable", nullable}, {"chained", chained},
+	} {
+		for _, policy := range []string{"first", "longest"} {
+			t.Run(tc.name+"/"+policy, func(t *testing.T) {
+				convert := func() (ConvertResult, []byte) {
+					res, err := parseAndConvert(tc.grammar, ConvertOptions{ChoicePolicy: policy})
+					if err != nil {
+						t.Fatal(err)
+					}
+					b, err := GenerateTokenBindings(res.Report.ExternalTokens, policy)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return res, b
+				}
+				a, b := convert()
+				c, d := convert()
+				if a.Prosa != c.Prosa || !bytes.Equal(b, d) {
+					t.Fatal("unstable fragment or bindings")
+				}
+				root := a.Report.Roots[0]
+				runGeneratedGoTest(t, "exprtest", a.Prosa, root, a.Report.ExternalTokens, policy, exprTreeHarness(root, "ID")+checks)
+			})
+		}
+	}
+	for _, control := range []string{strings.TrimPrefix(src, "%fallback ID JOIN.\n"), strings.Replace(src, "alias ::= ID.", "alias ::= AS ID.", 1)} {
+		if _, err := parseAndConvert(control, ConvertOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("caller-shifts-before-atom-reduces", func(t *testing.T) {
+		// Lemon shifts JOIN into the caller and requires END. Treating
+		// the first ID as an expression would also accept ID JOIN ID.
+		const grammar = `%fallback ID JOIN.
+%left ATOM.
+%left JOIN.
+input ::= expr alias.
+input ::= ID JOIN END.
+alias ::= ID.
+alias ::= .
+expr ::= ID. [ATOM]
+expr ::= expr op expr. [JOIN]
+op ::= JOIN.
+`
+		for _, policy := range []string{"first", "longest"} {
+			_, err := parseAndConvert(grammar, ConvertOptions{ChoicePolicy: policy})
+			if err == nil || !strings.Contains(err.Error(), "test.y:4:1: caller input of expr expr overlaps nonterminal infix operator lead JOIN") {
+				t.Fatalf("%s: expected early caller shift refusal, got %v", policy, err)
+			}
+		}
+	})
+	t.Run("blocked", func(t *testing.T) {
+		grammar := strings.Replace(src, "%left JOIN.", "%nonassoc JOIN.\n%left HIGH.", 1)
+		grammar = strings.Replace(grammar, "[JOIN]", "[HIGH]", 1) + "expr ::= expr HIGH expr. [JOIN]\n"
+		_, err := parseAndConvert(grammar, ConvertOptions{})
+		if err == nil || !strings.Contains(err.Error(), "test.y:4:1: caller input") {
+			t.Fatalf("expected source-located refusal, got %v", err)
+		}
+	})
+	t.Run("shared-expression", func(t *testing.T) {
+		const twoLeads = `%fallback ID JOIN.
+%fallback VALUE SECOND.
+%left ATOM.
+%left JOIN SECOND.
+input ::= expr alias.
+input ::= ID SECOND END.
+alias ::= ID.
+alias ::= .
+expr ::= ID. [ATOM]
+expr ::= VALUE. [ATOM]
+expr ::= expr op expr. [JOIN]
+op ::= JOIN.
+op ::= SECOND.
+`
+		multi := strings.Replace(src, "%left JOIN.", "%left ATOM.\n%left JOIN.", 1)
+		multi = strings.Replace(multi, "expr ::= ID.", "expr ::= ID. [ATOM]", 1) + "other ::= expr.\n"
+		for _, policy := range []string{"first", "longest"} {
+			for _, roots := range [][]string{{"input", "other"}, {"other", "input"}} {
+				opts := ConvertOptions{Roots: roots, ChoicePolicy: policy}
+				if _, err := parseAndConvert(multi, opts); err != nil {
+					t.Fatal(err)
+				}
+				_, err := parseAndConvert(multi+"other ::= ID JOIN END.\n", opts)
+				if err == nil || !strings.Contains(err.Error(), "test.y:4:1: caller input") {
+					t.Fatalf("%s %v: expected cross-root refusal, got %v", policy, roots, err)
+				}
+			}
+			_, err := parseAndConvert(twoLeads, ConvertOptions{ChoicePolicy: policy})
+			if err == nil || !strings.Contains(err.Error(), "test.y:5:1: caller input") {
+				t.Fatalf("%s: expected second lead refusal, got %v", policy, err)
+			}
+		}
+	})
+	t.Run("other-root", func(t *testing.T) {
+		grammar := src + "other ::= expr JOIN END.\n"
+		for _, roots := range [][]string{{"input", "other"}, {"other", "input"}} {
+			_, err := parseAndConvert(grammar, ConvertOptions{Roots: roots})
+			if err == nil || !strings.Contains(err.Error(), "caller other") {
+				t.Fatalf("expected direct overlap refusal, got %v", err)
+			}
+		}
+	})
+}

@@ -155,7 +155,9 @@ func convertIn(n *Syntax, m *module, d *decl, external map[string]string, inClas
 			id = found.ID
 		}
 		kinds := "class pattern"
-		if d.Kind == "node" || d.Kind == "root" || d.Kind == "expr" {
+		if d.Kind == "node" || d.Kind == "anyof" || d.Kind == "root" {
+			kinds = "token node anyof expr root"
+		} else if d.Kind == "expr" {
 			kinds = "token node expr root"
 		}
 		if inOpMatch {
@@ -200,7 +202,7 @@ func convertIn(n *Syntax, m *module, d *decl, external map[string]string, inClas
 			if utf8.RuneCountInString(e.Text) != 1 || t.Kind != "string" && (len(e.Text) != 1 || !identifierPart(rune(e.Text[0])) || e.Text == "_") {
 				return fail("expected one scalar in %q", t.Text)
 			}
-		} else if (d.Kind == "node" || d.Kind == "root" || d.Kind == "expr") && e.Text == "" {
+		} else if (d.Kind == "node" || d.Kind == "anyof" || d.Kind == "root" || d.Kind == "expr") && e.Text == "" {
 			return fail("empty node literal")
 		}
 		return e, nil

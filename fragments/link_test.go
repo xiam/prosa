@@ -77,7 +77,7 @@ func TestInvalid(t *testing.T) {
 		{"language Bad", "\"ok\"", "metadata"},
 		{"class C = z-a", "\"ok\"", "descending"},
 		{"node Dead = Missing", "\"ok\"", "Missing"},
-		{"class D = 0-9", "lib.D", "expected token node expr root"},
+		{"class D = 0-9", "lib.D", "expected token node anyof expr root"},
 		{"", "lib.Missing", "Missing"},
 		{"import \"nested\"", "lib.nested.T", "nested"},
 		{"node N = \"x\"", "lib.N->lib.N", "unexpected"},

@@ -1,0 +1,133 @@
+package generated
+
+import "testing"
+
+func TestList(t *testing.T) {
+	switch "CASE_NAME" {
+	case "standalone":
+		listOne := parseOK(t, "a")
+		checkNode(t, listOne, "List", 0, 1)
+		checkItems(t, listOne, []string{"a"}, [][2]int{{0, 1}})
+		listTwo := parseOK(t, "a,b")
+		checkNode(t, listTwo, "List", 0, 3)
+		checkItems(t, listTwo, []string{"a", "b"}, [][2]int{{0, 1}, {2, 3}})
+		listUnicode := parseOK(t, "a,é,b")
+		checkNode(t, listUnicode, "List", 0, 6)
+		checkItems(t, listUnicode, []string{"a", "é", "b"}, [][2]int{{0, 1}, {2, 4}, {5, 6}})
+		checkRejected(t, "", "a,", "a,,b", ",a", "a,b,", "a,b,b b")
+	case "terminated":
+		entry := parseOK(t, "a,b;")
+		checkNode(t, entry, "Entry", 0, 4)
+		inner := child(t, entry, "inner")
+		checkNode(t, inner, "Inner", 0, 3)
+		list := child(t, inner, "list")
+		checkNode(t, list, "List", 0, 3)
+		checkItems(t, list, []string{"a", "b"}, [][2]int{{0, 1}, {2, 3}})
+		entry = parseOK(t, "a,b!;")
+		inner = child(t, entry, "inner")
+		checkNode(t, inner, "Inner", 0, 4)
+		checkNode(t, child(t, inner, "list"), "List", 0, 3)
+		checkRejected(t, "a,b", "a,b,;", "a,;")
+	case "naive":
+		checkRejected(t, "a,b")
+	case "fixed":
+		entry := parseOK(t, "a,b")
+		checkNode(t, entry, "Entry", 0, 3)
+		list := child(t, entry, "list")
+		checkNode(t, list, "List", 0, 1)
+		checkItems(t, list, []string{"a"}, [][2]int{{0, 1}})
+		checkToken(t, entry.Fields["final"][0], "b", 2, 3)
+	case "node_items":
+		list := parseOK(t, "a,b")
+		checkNode(t, list, "List", 0, 3)
+		items := list.Fields["items"]
+		if len(list.Fields) != 1 || len(items) != 2 || len(list.Children) != 2 {
+			t.Fatalf("list fields %v, children %v", list.Fields, list.Children)
+		}
+		for i, want := range []string{"a", "b"} {
+			checkNode(t, items[i].Node, "Item", 2*i, 2*i+1)
+			checkToken(t, items[i].Node.Fields["name"][0], want, 2*i, 2*i+1)
+			if items[i].Node != list.Children[i] {
+				t.Fatalf("child %d is out of source order", i)
+			}
+		}
+	case "item_owns_comma":
+		list := parseOK(t, "a,")
+		checkNode(t, list, "List", 0, 2)
+		checkNode(t, child(t, list, "items"), "Item", 0, 2)
+		list = parseOK(t, "a,,b")
+		checkNode(t, list, "List", 0, 4)
+		items := list.Fields["items"]
+		if len(items) != 2 {
+			t.Fatalf("expected two items, got %v", items)
+		}
+		checkNode(t, items[0].Node, "Item", 0, 2)
+		checkNode(t, items[1].Node, "Item", 3, 4)
+		checkRejected(t, "a,,")
+	case "uncaptured":
+		list := parseOK(t, "a,b")
+		checkNode(t, list, "List", 0, 3)
+		if len(list.Fields) != 0 || len(list.Children) != 0 {
+			t.Fatalf("unexpected captures or child nodes: %#v", list)
+		}
+	case "dead_use":
+		entry := parseOK(t, ";")
+		checkNode(t, entry, "Entry", 0, 1)
+	}
+}
+
+func parseOK(t *testing.T, input string) *Node {
+	t.Helper()
+	node, err := Parse("input", input)
+	if err != nil || node == nil {
+		t.Fatalf("parse %q: root %v, err %v", input, node, err)
+	}
+	return node
+}
+
+func checkRejected(t *testing.T, inputs ...string) {
+	t.Helper()
+	for _, input := range inputs {
+		node, err := Parse("input", input)
+		if node != nil || err == nil {
+			t.Fatalf("accepted %q: root %v, err %v", input, node, err)
+		}
+	}
+}
+
+func checkNode(t *testing.T, n *Node, kind string, start, end int) {
+	t.Helper()
+	if n == nil || string(n.Info().Kind) != kind || n.Info().Span.Source != "input" ||
+		n.Info().Span.Start != start || n.Info().Span.End != end {
+		t.Fatalf("expected %s [%d,%d) on input, got %#v", kind, start, end, n)
+	}
+}
+
+func child(t *testing.T, n *Node, field string) *Node {
+	t.Helper()
+	values := n.Fields[field]
+	if len(values) != 1 || values[0].Node == nil || values[0].Token != nil {
+		t.Fatalf("expected one child in field %s, got %#v", field, values)
+	}
+	return values[0].Node
+}
+
+func checkItems(t *testing.T, n *Node, names []string, spans [][2]int) {
+	t.Helper()
+	items := n.Fields["items"]
+	if len(n.Fields) != 1 || len(items) != len(names) || len(n.Children) != 0 {
+		t.Fatalf("expected only item tokens, got fields %v, children %v", n.Fields, n.Children)
+	}
+	for i, text := range names {
+		checkToken(t, items[i], text, spans[i][0], spans[i][1])
+	}
+}
+
+func checkToken(t *testing.T, got Value, text string, start, end int) {
+	t.Helper()
+	if got.Node != nil || got.Token == nil || got.Token.Kind != "Name" ||
+		got.Token.Text != text || got.Token.Span.Source != "input" ||
+		got.Token.Span.Start != start || got.Token.Span.End != end {
+		t.Fatalf("expected Name %q [%d,%d), got %#v", text, start, end, got.Token)
+	}
+}

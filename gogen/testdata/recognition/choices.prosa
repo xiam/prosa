@@ -1,0 +1,7 @@
+token Name = [a-z]+
+token Equals = "="
+token Open = "("
+token Close = ")"
+skip Space = " "+
+node Statement = Name->assigned Equals Name->value | Name->callee Open Close
+node SharedSuffix = (Name->short | Name->long Open) Open Close

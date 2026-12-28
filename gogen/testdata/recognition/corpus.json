@@ -1,0 +1,235 @@
+{
+  "version": 1,
+  "unicodeVersion": "15.0.0",
+  "suites": [
+    {
+      "id": "document",
+      "grammar": "document.prosa",
+      "settings": {"entry": "Document", "choicePolicy": "first", "lookahead": 1},
+      "cases": [
+        {
+          "id": "english-assignment",
+          "input": "color=blue",
+          "outcome": "accept",
+          "diagnosticStage": "none",
+          "tokens": [
+            {"kind": "Word", "bytes": [0, 5], "text": "color"},
+            {"kind": "Equals", "bytes": [5, 6], "text": "="},
+            {"kind": "Word", "bytes": [6, 10], "text": "blue"}
+          ],
+          "tree": {
+            "kind": "Document", "bytes": [0, 10], "text": "color=blue",
+            "fields": {
+              "entries": [{
+                "kind": "Entry", "bytes": [0, 10], "text": "color=blue",
+                "fields": {
+                  "key": [{"kind": "Word", "bytes": [0, 5], "text": "color"}],
+                  "value": [{"kind": "Word", "bytes": [6, 10], "text": "blue"}]
+                }
+              }]
+            }
+          }
+        },
+        {
+          "id": "arabic-assignment",
+          "input": "لون=أزرق",
+          "outcome": "accept",
+          "diagnosticStage": "none",
+          "tokens": [
+            {"kind": "Word", "bytes": [0, 6], "text": "لون"},
+            {"kind": "Equals", "bytes": [6, 7], "text": "="},
+            {"kind": "Word", "bytes": [7, 15], "text": "أزرق"}
+          ],
+          "tree": {
+            "kind": "Document", "bytes": [0, 15], "text": "لون=أزرق",
+            "fields": {
+              "entries": [{
+                "kind": "Entry", "bytes": [0, 15], "text": "لون=أزرق",
+                "fields": {
+                  "key": [{"kind": "Word", "bytes": [0, 6], "text": "لون"}],
+                  "value": [{"kind": "Word", "bytes": [7, 15], "text": "أزرق"}]
+                }
+              }]
+            }
+          }
+        },
+        {
+          "id": "japanese-assignment",
+          "input": "色=青",
+          "outcome": "accept",
+          "diagnosticStage": "none",
+          "tokens": [
+            {"kind": "Word", "bytes": [0, 3], "text": "色"},
+            {"kind": "Equals", "bytes": [3, 4], "text": "="},
+            {"kind": "Word", "bytes": [4, 7], "text": "青"}
+          ],
+          "tree": {
+            "kind": "Document", "bytes": [0, 7], "text": "色=青",
+            "fields": {
+              "entries": [{
+                "kind": "Entry", "bytes": [0, 7], "text": "色=青",
+                "fields": {
+                  "key": [{"kind": "Word", "bytes": [0, 3], "text": "色"}],
+                  "value": [{"kind": "Word", "bytes": [4, 7], "text": "青"}]
+                }
+              }]
+            }
+          }
+        },
+        {
+          "id": "distinct-accents-with-skip-and-repetition",
+          "input": "café =青,cafe\u0301,لون  ",
+          "outcome": "accept",
+          "diagnosticStage": "none",
+          "tokens": [
+            {"kind": "Word", "bytes": [0, 5], "text": "café"},
+            {"kind": "Equals", "bytes": [6, 7], "text": "="},
+            {"kind": "Word", "bytes": [7, 10], "text": "青"},
+            {"kind": "Comma", "bytes": [10, 11], "text": ","},
+            {"kind": "Word", "bytes": [11, 17], "text": "cafe\u0301"},
+            {"kind": "Comma", "bytes": [17, 18], "text": ","},
+            {"kind": "Word", "bytes": [18, 24], "text": "لون"}
+          ],
+          "tree": {
+            "kind": "Document", "bytes": [0, 24], "text": "café =青,cafe\u0301,لون",
+            "fields": {
+              "entries": [
+                {
+                  "kind": "Entry", "bytes": [0, 10], "text": "café =青",
+                  "fields": {
+                    "key": [{"kind": "Word", "bytes": [0, 5], "text": "café"}],
+                    "value": [{"kind": "Word", "bytes": [7, 10], "text": "青"}]
+                  }
+                },
+                {
+                  "kind": "Entry", "bytes": [11, 17], "text": "cafe\u0301",
+                  "fields": {
+                    "key": [{"kind": "Word", "bytes": [11, 17], "text": "cafe\u0301"}]
+                  }
+                },
+                {
+                  "kind": "Entry", "bytes": [18, 24], "text": "لون",
+                  "fields": {
+                    "key": [{"kind": "Word", "bytes": [18, 24], "text": "لون"}]
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "unmatched-input",
+          "input": "色#青",
+          "outcome": "reject",
+          "diagnosticStage": "lex"
+        }
+      ]
+    },
+    {
+      "id": "statement-first",
+      "grammar": "choices.prosa",
+      "settings": {"entry": "Statement", "choicePolicy": "first", "lookahead": 1},
+      "cases": [
+        {
+          "id": "committed-assignment-rejects-call",
+          "input": "color()",
+          "outcome": "reject",
+          "diagnosticStage": "parse",
+          "tokens": [
+            {"kind": "Name", "bytes": [0, 5], "text": "color"},
+            {"kind": "Open", "bytes": [5, 6], "text": "("},
+            {"kind": "Close", "bytes": [6, 7], "text": ")"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "statement-longest",
+      "grammar": "choices.prosa",
+      "settings": {"entry": "Statement", "choicePolicy": "longest", "lookahead": null},
+      "cases": [
+        {
+          "id": "call-discards-failed-assignment-capture",
+          "input": "color()",
+          "outcome": "accept",
+          "diagnosticStage": "none",
+          "tokens": [
+            {"kind": "Name", "bytes": [0, 5], "text": "color"},
+            {"kind": "Open", "bytes": [5, 6], "text": "("},
+            {"kind": "Close", "bytes": [6, 7], "text": ")"}
+          ],
+          "tree": {
+            "kind": "Statement", "bytes": [0, 7], "text": "color()",
+            "fields": {
+              "callee": [{"kind": "Name", "bytes": [0, 5], "text": "color"}]
+            }
+          }
+        },
+        {
+          "id": "malformed-eof",
+          "input": "color(",
+          "outcome": "reject",
+          "diagnosticStage": "parse",
+          "tokens": [
+            {"kind": "Name", "bytes": [0, 5], "text": "color"},
+            {"kind": "Open", "bytes": [5, 6], "text": "("}
+          ]
+        },
+        {
+          "id": "rejected-trailing-token",
+          "input": "color() more",
+          "outcome": "reject",
+          "diagnosticStage": "parse",
+          "tokens": [
+            {"kind": "Name", "bytes": [0, 5], "text": "color"},
+            {"kind": "Open", "bytes": [5, 6], "text": "("},
+            {"kind": "Close", "bytes": [6, 7], "text": ")"},
+            {"kind": "Name", "bytes": [8, 12], "text": "more"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "suffix-first",
+      "grammar": "choices.prosa",
+      "settings": {"entry": "SharedSuffix", "choicePolicy": "first", "lookahead": 1},
+      "cases": [
+        {
+          "id": "short-choice-leaves-shared-suffix",
+          "input": "color()",
+          "outcome": "accept",
+          "diagnosticStage": "none",
+          "tokens": [
+            {"kind": "Name", "bytes": [0, 5], "text": "color"},
+            {"kind": "Open", "bytes": [5, 6], "text": "("},
+            {"kind": "Close", "bytes": [6, 7], "text": ")"}
+          ],
+          "tree": {
+            "kind": "SharedSuffix", "bytes": [0, 7], "text": "color()",
+            "fields": {
+              "short": [{"kind": "Name", "bytes": [0, 5], "text": "color"}]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "suffix-longest",
+      "grammar": "choices.prosa",
+      "settings": {"entry": "SharedSuffix", "choicePolicy": "longest", "lookahead": null},
+      "cases": [
+        {
+          "id": "long-choice-strands-shared-suffix",
+          "input": "color()",
+          "outcome": "reject",
+          "diagnosticStage": "parse",
+          "tokens": [
+            {"kind": "Name", "bytes": [0, 5], "text": "color"},
+            {"kind": "Open", "bytes": [5, 6], "text": "("},
+            {"kind": "Close", "bytes": [6, 7], "text": ")"}
+          ]
+        }
+      ]
+    }
+  ]
+}

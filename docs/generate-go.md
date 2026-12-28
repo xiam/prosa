@@ -45,6 +45,152 @@ and half-open byte spans of the significant tokens. With `Parse`, the
 [recognition traces](specs/grammar.md#worked-recognition-traces) for the
 token stream and nearby inputs that are rejected.
 
+## Generate a directly recursive list
+
+In a standalone grammar, use the same item and optional field name in both
+arms. Use a literal separator that the caller cannot take immediately after
+the list.
+
+```prosa
+language Names
+token Name = [a-z]+
+node List = List "," Name->items | Name->items
+root Entry = List->list ";"
+```
+
+Generate this grammar with `prosa generate-go` as above. Parsing `a;` gives
+one `List` under `Fields["list"]`. Parsing `a,b;` gives a single list node
+with two token values in its `items` field. The parser rejects `a,b,;`.
+A bare list can also be the selected whole-input entry. See the
+[directly recursive list contract](specs/grammar.md#directly-recursive-lists)
+for supported captures, caller boundaries and byte spans.
+
+## Report diagnostics and recover one field
+
+For a standalone parser, pass `ParseOptions{}` to `ParseWithDiagnostics` to
+get structured lexical and syntax diagnostics. Supply a `RecoverySite` to
+enable repair at one named token capture. This record grammar synchronizes
+at a semicolon or when it reaches EOF.
+
+```prosa
+language Records
+token Word = [\p{L}]+
+token Equals = "="
+token Separator = ";"
+node Record = Word->key Equals Word->value
+root File = Record->records (Separator Record->records)*
+```
+
+The following call uses a `records` package generated from that grammar.
+
+```go
+result, err := records.ParseWithDiagnostics("input", "色=;x=y", records.ParseOptions{
+    Recovery: &records.RecoverySite{
+        Production: "Record",
+        Field:      "value",
+        SyncToken:  "Separator",
+    },
+})
+```
+
+Check `err` for configuration, resource, and construction failures. Check
+`result.Diagnostics` for problems in the input. This call retains the key
+`色` and the whole second record. It omits the first `value` and reports a
+missing-value diagnostic with offending span `[4,5)` and empty repair span
+`[4,4)`. Set `AtEOF: true` with an empty `SyncToken` to scan only to EOF.
+See the [recovery contract](specs/go-generation.md#structured-diagnostics-and-scoped-recovery)
+for eligible captures and the result fields.
+
+## Bound generated scanning and parsing
+
+Set `ScanLimits` to restrict the supplied string and the size of each open
+token. Set `parser.Limits` to control LeafKit's work and replay distance.
+This example uses the generated `records` package above, the `errors` package,
+and `github.com/xiam/leafkit/parser`.
+
+```go
+result, err := records.ParseWithDiagnosticsAndScanLimits("input", "x=éé", records.ParseOptions{
+    Limits: parser.Limits{Steps: 1000, RetainedBytes: 64},
+}, records.ScanLimits{MaxInputBytes: 64, MaxTokenBytes: 4})
+var exhausted *records.LimitError
+if errors.As(err, &exhausted) {
+    // Use exhausted.Stage to identify input, scanner or parser exhaustion.
+}
+```
+
+`éé` occupies four bytes. With `MaxTokenBytes: 3` the same call returns a
+`LimitScanner` error. A tentative longer token match can also exhaust the
+byte allowance while the scanner decides between candidates. `TokensWithLimits`
+applies the scan settings for callers that only need tokens. Zero scan limits
+leave scanning unbounded and zero parser limits select LeafKit defaults.
+Generated parsers still buffer all significant tokens before parsing.
+Use `MaxInputBytes` to reject oversized strings before token materialization.
+See the [resource limit contract](specs/go-generation.md#input-scanner-and-parser-limits).
+
+## Read ambiguous alternatives (`anyof`)
+
+When a rule is declared with `anyof`, a single surviving reading produces an
+ordinary node of that kind, while two or more surviving readings produce a
+`tree.KindAmbiguity` (`leafkit:ambiguity`) node whose `Children` are the
+surviving readings and whose `Fields` map is empty. Always check `Info().Kind`
+before reading `Fields`:
+
+```go
+root, err := statements.Parse("input.txt", "T * x;")
+if err != nil {
+    return err
+}
+stmt := root.Fields["statement"][0].Node
+var readings []*statements.Node
+if stmt.Info().Kind == tree.KindAmbiguity {
+    readings = stmt.Children
+} else {
+    readings = []*statements.Node{stmt}
+}
+for _, r := range readings {
+    // Each reading carries its own captures (e.g. type/name vs left/right).
+    _ = r.Fields
+}
+```
+
+When surviving readings end at different positions, `Parse` and
+`ParseWithDiagnostics` can return a `tree.KindAmbiguity` node directly as the
+root, with the grammar-root readings in `Children`. Because readings can share
+child nodes, treat returned nodes as read-only and never mutate them in place.
+Set `ParseOptions.Limits` when parsing untrusted or highly ambiguous inputs.
+
+### Keep readings with host bindings
+
+With `-bindings`, give each `anyof` declaration a rule binding with `slot` and
+`kind`, either in `rules` or through `defaultRules` without
+`transparent: true`. A host token source and host `guard` predicates can then
+decide what each token is from host data while every reading is kept:
+
+```json
+{
+  "operands": {"Word": {"kind": "token", "rule": "p.Tok(p.Kind(\"word\"))", "pattern": "p.Kind(\"word\")"}},
+  "defaultRules": {},
+  "rules": {
+    "Head": {"slot": "\"Head\"", "kind": "\"Head\"", "guard": "classIs(\"Head\")",
+             "fields": {"w": {"operand": "Word", "shape": "required"}}}
+  }
+}
+```
+
+For `anyof Group = Core->core Phrase->phrase | Core->core`, the generated rule
+is `p.Choose(p.ChoiceSpec{Policy: p.All, Slot: "Group"}, p.Make("Group", "Group", ...), p.Make("Group", "Group", ...))`.
+A `guard` on the `anyof` binding wraps each alternative's `p.Make`, so it
+accepts or rejects one reading at a time. A guard reads the node's tokens with
+`v.Parts.Tokens("")`. Give a recursive host token operand a `pattern` and a
+direct `p.Tok(...)` rule so recursion progress can be proven.
+
+Prosa emits only rule functions in host mode. The host supplies
+`Builders.Ambiguity` (LeafKit substitutes a default only for `tree.Node`),
+handles a `leafkit:ambiguity` root from `Run` when readings end at different
+positions, and keeps `anyof` productions and productions reachable from them
+out of its own recovery sites. See the
+[host contract](specs/go-generation.md#ambiguous-declarations-anyof).
+
 ## Check prefix-sharing alternatives
 
 Run both standalone policies and the two-token host binding on the

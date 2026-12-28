@@ -1,0 +1,204 @@
+package generated
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"unicode"
+
+	"github.com/xiam/leafkit/tree"
+)
+
+type corpusValue struct {
+	Kind   string                   `json:"kind"`
+	Bytes  []int                    `json:"bytes"`
+	Text   string                   `json:"text"`
+	Fields map[string][]corpusValue `json:"fields"`
+}
+
+type corpusCase struct {
+	ID              string        `json:"id"`
+	Input           string        `json:"input"`
+	Outcome         string        `json:"outcome"`
+	DiagnosticStage string        `json:"diagnosticStage"`
+	Tokens          []corpusValue `json:"tokens"`
+	Tree            *corpusValue  `json:"tree"`
+}
+
+func TestCorpusCases(t *testing.T) {
+	file, err := os.Open("cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	var suite struct {
+		UnicodeVersion string       `json:"unicodeVersion"`
+		Cases          []corpusCase `json:"cases"`
+	}
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&suite); err != nil {
+		t.Fatal(err)
+	}
+	if unicode.Version != suite.UnicodeVersion {
+		t.Fatalf("Unicode data version = %s, corpus requires %s", unicode.Version, suite.UnicodeVersion)
+	}
+	if len(suite.Cases) == 0 {
+		t.Fatal("no corpus cases")
+	}
+
+	ids := map[string]bool{}
+	var control *corpusCase
+	for _, fixture := range suite.Cases {
+		if fixture.ID == "" || ids[fixture.ID] {
+			t.Fatalf("missing or duplicate fixture ID %q", fixture.ID)
+		}
+		ids[fixture.ID] = true
+		t.Run(fixture.ID, func(t *testing.T) {
+			if err := fixture.check(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if control == nil && len(fixture.Tokens) > 0 {
+			control = &fixture
+		}
+	}
+
+	t.Run("wrong-expected-span", func(t *testing.T) {
+		if control == nil {
+			t.Fatal("negative control needs a fixture with significant tokens")
+		}
+		bad := *control
+		bad.Tokens = slices.Clone(control.Tokens)
+		bad.Tokens[0].Bytes = slices.Clone(bad.Tokens[0].Bytes)
+		if len(bad.Tokens[0].Bytes) != 2 {
+			t.Fatalf("%s: malformed negative control span", bad.ID)
+		}
+		bad.Tokens[0].Bytes[1]--
+		err := bad.check()
+		want := bad.ID + ": token[0]: byte span"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("wrong expected span: got %v, want a diagnostic containing %q", err, want)
+		}
+	})
+}
+
+func (c corpusCase) check() error {
+	fail := func(format string, args ...any) error {
+		return fmt.Errorf("%s: %s", c.ID, fmt.Sprintf(format, args...))
+	}
+	tokens, scanErr := Tokens(c.ID, c.Input)
+	root, parseErr := Parse(c.ID, c.Input)
+	outcome, stage := "accept", "none"
+	switch {
+	case scanErr != nil:
+		outcome, stage = "reject", "lex"
+		if parseErr == nil {
+			return fail("Parse accepted input that Tokens rejected")
+		}
+	case parseErr != nil:
+		outcome, stage = "reject", "parse"
+	}
+	if outcome != c.Outcome || stage != c.DiagnosticStage {
+		return fail("outcome/stage = %s/%s, want %s/%s (Tokens error: %v, Parse error: %v)",
+			outcome, stage, c.Outcome, c.DiagnosticStage, scanErr, parseErr)
+	}
+	if stage == "lex" {
+		if c.Tokens != nil || c.Tree != nil {
+			return fail("lex rejection must omit tokens and tree")
+		}
+		return nil
+	}
+	if c.Tokens == nil {
+		return fail("lexical success requires tokens")
+	}
+	if len(tokens) != len(c.Tokens) {
+		return fail("token count = %d, want %d", len(tokens), len(c.Tokens))
+	}
+	for i, tok := range tokens {
+		path := fmt.Sprintf("token[%d]", i)
+		if err := c.checkValue(path, c.Tokens[i], Value{Token: &tok}); err != nil {
+			return fail("%v", err)
+		}
+	}
+	if stage == "parse" {
+		if c.Tree != nil || root != nil {
+			return fail("parse rejection must have no tree")
+		}
+		return nil
+	}
+	if c.Tree == nil || c.Tree.Fields == nil {
+		return fail("acceptance requires a tree with fields")
+	}
+	if err := c.checkValue("tree", *c.Tree, Value{Node: root}); err != nil {
+		return fail("%v", err)
+	}
+	return nil
+}
+
+func (c corpusCase) checkValue(path string, want corpusValue, got Value) error {
+	if want.Fields == nil {
+		if got.Token == nil || got.Node != nil {
+			return fmt.Errorf("%s: expected a token", path)
+		}
+		return c.checkSlice(path, want, string(got.Token.Kind), got.Token.Text, got.Token.Span)
+	}
+	if got.Node == nil || got.Token != nil {
+		return fmt.Errorf("%s: expected a node", path)
+	}
+	info := got.Node.Info()
+	if err := c.checkSlice(path, want, string(info.Kind), "", info.Span); err != nil {
+		return err
+	}
+	names := slices.Sorted(maps.Keys(want.Fields))
+	var gotNames []string
+	for name, values := range got.Node.Fields {
+		if len(values) > 0 {
+			gotNames = append(gotNames, name)
+		}
+	}
+	slices.Sort(gotNames)
+	if !slices.Equal(gotNames, names) {
+		return fmt.Errorf("%s: field names = %v, want %v", path, gotNames, names)
+	}
+	for _, name := range names {
+		values := got.Node.Fields[name]
+		expected := want.Fields[name]
+		if len(values) != len(expected) {
+			return fmt.Errorf("%s.%s: value count = %d, want %d", path, name, len(values), len(expected))
+		}
+		for i, value := range values {
+			if err := c.checkValue(fmt.Sprintf("%s.%s[%d]", path, name, i), expected[i], value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c corpusCase) checkSlice(path string, want corpusValue, kind, tokenText string, span tree.Span) error {
+	if kind != want.Kind {
+		return fmt.Errorf("%s: kind = %q, want %q", path, kind, want.Kind)
+	}
+	if span.Source != tree.SourceID(c.ID) {
+		return fmt.Errorf("%s: source = %q, want %q", path, span.Source, c.ID)
+	}
+	if !slices.Equal([]int{span.Start, span.End}, want.Bytes) {
+		return fmt.Errorf("%s: byte span = [%d %d], want %v", path, span.Start, span.End, want.Bytes)
+	}
+	if span.Start < 0 || span.End < span.Start || span.End > len(c.Input) {
+		return fmt.Errorf("%s: byte span [%d %d] outside input", path, span.Start, span.End)
+	}
+	if text := c.Input[span.Start:span.End]; text != want.Text {
+		return fmt.Errorf("%s: source slice = %q, want %q", path, text, want.Text)
+	}
+	if want.Fields == nil && tokenText != want.Text {
+		return fmt.Errorf("%s: token text = %q, want %q", path, tokenText, want.Text)
+	}
+	return nil
+}
