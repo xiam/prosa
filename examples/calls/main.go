@@ -77,6 +77,7 @@ func (s source) Read(m p.Mark, _ p.Request) (p.Read, error) {
 	if i == len(s) {
 		return p.Read{Status: p.EndOfInput, Next: p.Mark{Byte: i}}, nil
 	}
+
 	start := i
 	kind := p.TokenKind("punctuation")
 	if s[i] >= 'a' && s[i] <= 'z' {
@@ -87,37 +88,45 @@ func (s source) Read(m p.Mark, _ p.Request) (p.Read, error) {
 	} else {
 		i++
 	}
+
 	tok := p.Token{Kind: kind, Text: string(s[start:i]), Span: tree.Span{Source: "calls", Start: start, End: i}}
 	return p.Read{Status: p.TokenReady, Token: tok, Next: p.Mark{Byte: i}}, nil
 }
+
 func parse(input string, limits p.Limits) (*FunctionCall, error) {
 	rules := map[string]p.Rule{"entry": ProsaFunctionCall()}
 	if err := ProsaRegisterRules(rules); err != nil {
 		return nil, err
 	}
+
 	engine, err := p.Configure(p.Grammar{Start: "entry", Rules: rules}, builders(), limits)
 	if err != nil {
 		return nil, err
 	}
+
 	file, _, err := engine.Start(source(input), "").Run()
 	if err != nil {
 		return nil, err
 	}
+
 	child, ok := file.Child(0)
 	if !ok {
 		return nil, fmt.Errorf("missing call")
 	}
+
 	call, ok := child.(*FunctionCall)
 	if !ok {
 		return nil, fmt.Errorf("unexpected root %T", child)
 	}
 	return call, nil
 }
+
 func main() {
 	input := "f(g(x), y)"
 	if len(os.Args) > 1 {
 		input = os.Args[1]
 	}
+
 	call, err := parse(input, p.Limits{Depth: 256, Steps: 100000})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

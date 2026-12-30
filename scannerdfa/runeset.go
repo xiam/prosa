@@ -96,12 +96,14 @@ func normalizeRuneSet(in []runeRange) runeSet {
 	if len(cleaned) == 0 {
 		return nil
 	}
+
 	sort.Slice(cleaned, func(i, j int) bool {
 		if cleaned[i].lo != cleaned[j].lo {
 			return cleaned[i].lo < cleaned[j].lo
 		}
 		return cleaned[i].hi < cleaned[j].hi
 	})
+
 	out := make(runeSet, 0, len(cleaned))
 	cur := cleaned[0]
 	for _, next := range cleaned[1:] {
