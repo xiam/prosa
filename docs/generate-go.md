@@ -53,8 +53,11 @@ the list.
 
 ```prosa
 language Names
+
 token Name = [a-z]+
+
 node List = List "," Name->items | Name->items
+
 root Entry = List->list ";"
 ```
 
@@ -74,10 +77,13 @@ at a semicolon or when it reaches EOF.
 
 ```prosa
 language Records
+
 token Word = [\p{L}]+
 token Equals = "="
 token Separator = ";"
+
 node Record = Word->key Equals Word->value
+
 root File = Record->records (Separator Record->records)*
 ```
 

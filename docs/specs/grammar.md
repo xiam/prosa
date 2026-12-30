@@ -26,6 +26,7 @@ token Equal = "="
 token Number = D+
 
 node Assignment = Identifier->name Equal (Number | Identifier)->value
+
 root File = {
     Assignment->items
     ("," Assignment->items)*
@@ -250,6 +251,7 @@ provides no named matcher or parser literal.
 
 ```prosa
 language Probe
+
 root Entry = Entry{0}
 ```
 
@@ -469,6 +471,7 @@ their values, as in this list of names.
 
 ```prosa
 token Name = [a-z]+
+
 node List = List "," Name->items | Name->items
 ```
 
@@ -605,6 +608,7 @@ body, this fragment describes a pattern declaration in Prosa.
 token PatternKeyword = "pattern"
 token Equals = "="
 token HorizontalSpace = [" " | "\t"]+
+
 node PatternDecl = {
     PatternKeyword HorizontalSpace Identifier->name
     HorizontalSpace? Equals HorizontalSpace? PatternBody->body

@@ -12,6 +12,7 @@ token Number = D+
 
 // Syntax rules: nodes and the single grammar entry point (root).
 node Assignment = Identifier->name Equal (Number | Identifier)->value
+
 root File = {
     Assignment->items
     ("," Assignment->items)*

@@ -73,6 +73,7 @@ Save the entry beside it as `counts.prosa`:
 ```prosa
 language Counts
 import "./integer" as num
+
 root Count = num.Integer->value
 ```
 

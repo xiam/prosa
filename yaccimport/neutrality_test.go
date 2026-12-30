@@ -113,13 +113,26 @@ func findToolchainRepoRoot(t *testing.T) string {
 	}
 }
 
+func checkTextFileNeutrality(path string, src []byte) []string {
+	var violations []string
+	low := strings.ToLower(string(src))
+	for _, bad := range forbiddenNeutralitySubstrings {
+		if strings.Contains(low, bad) {
+			violations = append(violations, fmt.Sprintf("%s: template/runtime text violates toolchain grammar neutrality (matched %q)", path, bad))
+		}
+	}
+	return violations
+}
+
 // TestCoreYaccimportNeutrality verifies whole-toolchain grammar neutrality:
 //   - yaccimport/dialect/, pegimport/dialect/, and lemonimport/dialect/ directories do not exist;
-//   - across every Go file recursively under cmd/, fragments/, gogen/,
-//     yaccimport/, pegimport/, and lemonimport/: zero imports containing "/dialect"
-//     and zero exported identifiers (including embedded exported struct fields)
-//     containing dialect-specific names (kwlist, pg18, postgres, mysql,
-//     python, cpython, pygram, sqlite).
+//   - across every Go file recursively under cmd/, codegenir/, fragments/, gogen/,
+//     rustgen/, scannerdfa/, yaccimport/, pegimport/, and lemonimport/: zero imports
+//     containing "/dialect" and zero exported identifiers (including embedded exported
+//     struct fields) containing dialect-specific names (kwlist, pg18, postgres, mysql,
+//     python, cpython, pygram, sqlite);
+//   - the maintained Rust runtime template rustgen/runtime.rs.txt contains zero
+//     dialect-specific names.
 func TestCoreYaccimportNeutrality(t *testing.T) {
 	root := findToolchainRepoRoot(t)
 
@@ -134,8 +147,10 @@ func TestCoreYaccimportNeutrality(t *testing.T) {
 		}
 	}
 
+	trees := []string{"cmd", "codegenir", "fragments", "gogen", "rustgen", "scannerdfa", "yaccimport", "pegimport", "lemonimport"}
+	visited := make(map[string]int, len(trees))
 	checked := 0
-	for _, tree := range []string{"cmd", "fragments", "gogen", "yaccimport", "pegimport", "lemonimport"} {
+	for _, tree := range trees {
 		base := filepath.Join(root, tree)
 		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -148,6 +163,7 @@ func TestCoreYaccimportNeutrality(t *testing.T) {
 				return nil
 			}
 			checked++
+			visited[tree]++
 			violations, parseErr := checkGoFileNeutrality(path, nil)
 			if parseErr != nil {
 				t.Errorf("parse %s: %v", path, parseErr)
@@ -161,10 +177,26 @@ func TestCoreYaccimportNeutrality(t *testing.T) {
 		if err != nil {
 			t.Fatalf("walk %s: %v", base, err)
 		}
+		if visited[tree] == 0 {
+			t.Fatalf("expected at least one .go file in %s/", tree)
+		}
 	}
 	if checked == 0 {
 		t.Fatal("expected toolchain .go files to inspect")
 	}
+
+	rustRuntimePath := filepath.Join(root, "rustgen", "runtime.rs.txt")
+	rustRuntimeBytes, err := os.ReadFile(rustRuntimePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", rustRuntimePath, err)
+	}
+	if len(rustRuntimeBytes) == 0 {
+		t.Fatalf("expected non-empty %s", rustRuntimePath)
+	}
+	for _, v := range checkTextFileNeutrality(rustRuntimePath, rustRuntimeBytes) {
+		t.Error(v)
+	}
+	t.Logf("neutrality guard visited %d Go files across %v plus rustgen/runtime.rs.txt (%d bytes)", checked, trees, len(rustRuntimeBytes))
 }
 
 func TestNeutralityGuardRejectsForbiddenFixtures(t *testing.T) {

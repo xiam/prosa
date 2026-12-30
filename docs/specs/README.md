@@ -11,6 +11,12 @@
 - [Prosa frontend](frontend.md): handwritten ByteScan/LeafKit reader, canonical
   import roots, typed expressions, and target-agnostic compiler handoff.
 
+- [Parser runtime contract & shared codegen IR](runtime-contract.md):
+  language-neutral parser runtime ABI (`TokenReader`/marks, `Node`/`Token`
+  tree model, `first`/`longest`/`anyof` choice policies, execution budgets,
+  structured diagnostics), shared lowered `codegenir/` contract, and `#71`/`#72`
+  interface boundaries.
+
 - [Go generation](go-generation.md): standalone ByteScan/LeafKit parsers,
   reusable fragments, typed host bindings, consuming rootless host recursion,
   and supported grammar coverage.
@@ -55,7 +61,8 @@ Prosa is a **language- and grammar-neutral** DSL and parser-generator toolchain
 with Bison/Yacc, Lemon, and PEG importers.
 
 - The entire Prosa toolchain — grammar (`docs/specs/grammar.md`), CLI
-  commands (`cmd/`), frontend (`fragments/`), code generators (`gogen/`),
+  commands (`cmd/`), shared codegen IR (`codegenir/`), frontend (`fragments/`),
+  code generators (`gogen/`, `rustgen/`), scanner DFA compiler (`scannerdfa/`),
   Bison/Yacc importer (`yaccimport/`), Lemon importer (`lemonimport/`), and
   PEG importer (`pegimport/`) — MUST NOT contain grammar- or dialect-specific
   keyword tables, scanner-lookahead rules, dialect CLI flags, dialect
@@ -73,6 +80,7 @@ with Bison/Yacc, Lemon, and PEG importers.
   indentation lexers, and upstream grammar oracle test suites belong
   exclusively in downstream consumer repositories.
 - The recursive AST guard `TestCoreYaccimportNeutrality`
-  (`yaccimport/neutrality_test.go`) checks `cmd/`, `fragments/`, `gogen/`,
-  `yaccimport/`, `lemonimport/`, and `pegimport/` in default CI. It also
-  rejects `dialect/` subdirectories in the three importer packages.
+  (`yaccimport/neutrality_test.go`) checks `cmd/`, `codegenir/`, `fragments/`,
+  `gogen/`, `rustgen/`, `scannerdfa/`, `yaccimport/`, `lemonimport/`, and
+  `pegimport/` (plus `rustgen/runtime.rs.txt`) in default CI. It also rejects
+  `dialect/` subdirectories in the three importer packages.
