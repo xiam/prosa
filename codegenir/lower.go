@@ -164,6 +164,7 @@ func LowerRecursiveLists(p *f.Program, mode Mode) (*f.Program, map[f.Identity]*R
 	if len(lists) == 0 {
 		return p, lists, nil
 	}
+
 	program := *p
 	program.AllDeclarations = slices.Clone(program.AllDeclarations)
 	program.ValidationDeclarations = slices.Clone(program.ValidationDeclarations)
@@ -521,6 +522,7 @@ func resolveRuleChoiceSpec(p *f.Program, d *f.Declaration, defaultPolicy ChoiceP
 	if effPolicy == "" {
 		effPolicy = defaultPolicy
 	}
+
 	spec := ChoiceSpec{
 		Policy: effPolicy,
 	}
@@ -536,6 +538,7 @@ func resolveRuleChoiceSpec(p *f.Program, d *f.Declaration, defaultPolicy ChoiceP
 			spec.Lookahead = budgets.DefaultLookahead
 		}
 	}
+
 	if spec.UnboundedLookahead && spec.Lookahead > 0 {
 		return ChoiceSpec{}, Fail(p, d, d.Expression, "unboundedLookahead and lookahead > 0 are mutually exclusive")
 	}

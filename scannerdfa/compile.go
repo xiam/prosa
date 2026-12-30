@@ -104,7 +104,8 @@ func CompileProgram(p *f.Program, opts Options) (*Table, error) {
 		literal string
 	}
 	var tasks []matcherTask
-	tokenIdx, skipIdx := 0, 0
+	tokenIdx := 0
+	skipIdx := 0
 	for _, d := range p.AllDeclarations {
 		if !visited[d.ID] {
 			continue
@@ -135,6 +136,7 @@ func CompileProgram(p *f.Program, opts Options) (*Table, error) {
 			skipIdx++
 		}
 	}
+
 	for i, lit := range literals {
 		name := fmt.Sprintf("$literal%d", i)
 		m := Matcher{
@@ -472,7 +474,9 @@ func (b *nfaBuilder) validateExprCycles(d *f.Declaration, e *f.Expr) error {
 }
 
 func (b *nfaBuilder) compileExpr(d *f.Declaration, e *f.Expr) (nfaFrag, error) {
-	file, declName, span := d.File, d.FlatName, e.Span
+	file := d.File
+	declName := d.FlatName
+	span := e.Span
 	switch e.Kind {
 	case f.Exact:
 		n, err := strconv.Atoi(e.Count)

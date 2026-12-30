@@ -131,6 +131,7 @@ func minTokens(declIndex map[f.Identity]*f.Declaration, e *f.Expr) int {
 		}
 	}
 	collect(e)
+
 	for changed := true; changed; {
 		changed = false
 		for _, d := range decls {
@@ -144,6 +145,7 @@ func minTokens(declIndex map[f.Identity]*f.Declaration, e *f.Expr) int {
 			}
 		}
 	}
+
 	return minTokensExpr(e, bounds)
 }
 
