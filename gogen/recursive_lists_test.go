@@ -214,3 +214,33 @@ node Entry = shared.Inner "," shared.Name
 		t.Fatalf("expected imported list use-site diagnostic, got %v", err)
 	}
 }
+
+func TestGeneratedRecursiveRootListLiteralKinds(t *testing.T) {
+	src := "language Demo\nroot Items = Items \",\" \"x\" | \"x\"\n"
+	path := put(t, t.TempDir(), "items.prosa", src)
+	program := compile(t, path, "", nil)
+	files := map[string]string{
+		"parser.go": string(emit(t, program, Options{Package: "generated"})),
+		"parser_test.go": `package generated
+
+import "testing"
+
+func TestRecursiveRootLiteralKinds(t *testing.T) {
+	tokens, err := Tokens("input", "x,x")
+	if err != nil {
+		t.Fatalf("Tokens: %v", err)
+	}
+	want := []string{"$literal0", "$literal1", "$literal0"}
+	if len(tokens) != len(want) {
+		t.Fatalf("len(tokens) = %d, want %d (%+v)", len(tokens), len(want), tokens)
+	}
+	for i, w := range want {
+		if string(tokens[i].Kind) != w {
+			t.Fatalf("tokens[%d].Kind = %q, want %q (all: %+v)", i, tokens[i].Kind, w, tokens)
+		}
+	}
+}
+`,
+	}
+	runGenerated(t, files)
+}

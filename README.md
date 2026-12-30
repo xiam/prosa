@@ -1,7 +1,7 @@
 # Prosa — Parse Anything
 
-Describe the language you want to read. Prosa turns your rules into a Go
-parser that builds a syntax tree.
+Describe the language you want to read. Prosa turns your rules into a Go or
+Rust parser that builds a syntax tree.
 
 ## Read an assignment
 
@@ -54,6 +54,8 @@ regenerate the code whenever the rules change.
 
 ## Where to go next
 
+- [Generate a Rust parser](docs/generate-rust.md) in standalone DFA mode or
+  host-bound `TokenReader` mode with zero external crate dependencies.
 - [Check a grammar](docs/usage.md#validate-grammars) for alternatives that
   a shared prefix makes unreachable. The warning shows an example input.
 - [Write a recursive list](docs/generate-go.md#generate-a-directly-recursive-list)

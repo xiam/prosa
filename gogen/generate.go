@@ -3,6 +3,7 @@ package gogen
 import (
 	"bytes"
 	_ "embed"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/xiam/prosa/codegenir"
 	f "github.com/xiam/prosa/fragments"
 )
 
@@ -40,6 +42,7 @@ type generator struct {
 	hasRecursion       bool
 	measurements       map[measureKey]interval
 	p                  *f.Program
+	ir                 *codegenir.Module
 	options            Options
 	rules              map[f.Identity]RuleBinding
 	autoBound          map[f.Identity]bool
@@ -124,18 +127,13 @@ func generate(p *f.Program, options Options, checked func(*generator)) ([]byte, 
 		return nil, err
 	}
 	g := &generator{p: p, options: options, rules: map[f.Identity]RuleBinding{}, autoBound: map[f.Identity]bool{}, names: map[f.Identity]string{}, literalSet: map[string]bool{}, imports: map[string]string{}, declUsedMath: map[f.Identity]bool{}}
-	selected := p.Selected
-	if options.EntryRule != "" {
-		var found *f.Declaration
-		for _, d := range p.AllDeclarations {
-			if d.File == p.Files[0].Path && d.Name == options.EntryRule {
-				found = d
-			}
+	selected, err := codegenir.ResolveEntry(p, options.EntryRule)
+	if err != nil {
+		var entryErr *codegenir.EntryRuleError
+		if errors.As(err, &entryErr) {
+			return nil, &EntryRuleError{Err: entryErr.Err}
 		}
-		if found == nil {
-			return nil, &EntryRuleError{Err: fmt.Errorf("unknown entry rule %q", options.EntryRule)}
-		}
-		selected = found
+		return nil, err
 	}
 	prefix := "Prosa"
 	if options.Bindings != nil && options.Bindings.Prefix != "" {
@@ -169,136 +167,108 @@ func generate(p *f.Program, options Options, checked func(*generator)) ([]byte, 
 	if err := g.validateListBoundaries(selected, lists); err != nil {
 		return nil, err
 	}
-	visited := map[f.Identity]bool{}
-	var visit func(*f.Declaration)
-	visit = func(d *f.Declaration) {
-		if visited[d.ID] {
-			return
-		}
-		visited[d.ID] = true
-		walk(d.Expression, func(e *f.Expr) {
-			if e.Reference != nil && !e.Reference.External {
-				dep, _ := g.lookup(e.Reference.Identity)
-				visit(dep)
-			}
-			if isParserRuleKind(d.Kind) && e.Kind == f.Literal && !g.literalSet[e.Text] {
-				g.literalSet[e.Text] = true
-				g.literals = append(g.literals, e.Text)
-			}
-		})
+	mode := codegenir.ModeStandalone
+	if options.LexicalOnly {
+		mode = codegenir.ModeLexicalOnly
+	} else if options.Bindings != nil {
+		mode = codegenir.ModeHost
 	}
-	if options.LexicalOnly && selected == nil {
-		for _, d := range p.AllDeclarations {
-			if d.File == p.Files[0].Path {
-				visit(d)
-			}
-		}
-	} else {
-		visit(selected)
-	}
-	if options.Bindings == nil && !options.LexicalOnly {
-		if options.EntryRule == "" && p.Language != "" {
-			for _, d := range p.AllDeclarations {
-				if d.Active && (d.Kind == "token" || d.Kind == "skip") {
-					visit(d)
-				}
-			}
-		} else if isParserRuleKind(selected.Kind) {
-			for _, d := range p.AllDeclarations {
-				if d.Active && d.Kind == "skip" {
-					visit(d)
-				}
-			}
+	rulePolicies := make(map[f.Identity]codegenir.RulePolicy, len(g.rules))
+	for id, rb := range g.rules {
+		rulePolicies[id] = codegenir.RulePolicy{
+			ChoicePolicy:       codegenir.ChoicePolicy(rb.ChoicePolicy),
+			Lookahead:          rb.Lookahead,
+			UnboundedLookahead: rb.UnboundedLookahead,
 		}
 	}
-	for _, d := range p.AllDeclarations {
-		if visited[d.ID] {
-			g.declarations = append(g.declarations, d)
+	irMod, err := codegenir.Lower(g.p, codegenir.Options{
+		Mode:         mode,
+		EntryRule:    options.EntryRule,
+		ChoicePolicy: codegenir.ChoicePolicy(options.ChoicePolicy),
+		RulePolicies: rulePolicies,
+	})
+	if err != nil {
+		var entryErr *codegenir.EntryRuleError
+		if errors.As(err, &entryErr) {
+			return nil, &EntryRuleError{Err: entryErr.Err}
 		}
-	}
-	if err := g.validateAnyof(selected); err != nil {
 		return nil, err
 	}
-	if options.LexicalOnly {
-		for _, d := range g.declarations {
-			if d.Kind != "class" && d.Kind != "pattern" && d.Kind != "token" {
-				return nil, g.fail(d, d.Expression, "lexical-only mode supports only class, pattern, and token declarations")
-			}
-		}
+	g.ir = irMod
+	g.literals = irMod.Literals
+	for _, sym := range irMod.Symbols {
+		d, _ := g.lookup(sym.ID)
+		g.declarations = append(g.declarations, d)
 	}
-	if options.Bindings != nil {
-		for _, d := range g.declarations {
-			if g.recursive[d.ID] {
-				g.hasRecursion = true
-				break
-			}
-		}
+	if options.Bindings != nil && irMod.HasRecursion {
+		g.hasRecursion = true
 	}
 	m := fileModel{
 		Package:     options.Package,
 		Standalone:  options.Bindings == nil && !options.LexicalOnly,
 		LexicalOnly: options.LexicalOnly,
+		HasAnyof:    irMod.HasAnyof,
 	}
 	for _, d := range g.declarations {
 		g.currentDecl = d.ID
 		b := g.rules[d.ID]
 		e := emitted{Name: g.names[d.ID]}
-		if d.Kind == "expr" {
+		if rule, ok := irMod.RuleByID(d.ID); ok {
 			e.Result = "p.Rule"
-			e.Body = g.exprDecl(d, b)
-			if options.Bindings != nil {
-				if b.Guard != "" {
-					e.Body = fmt.Sprintf("p.Guard(%s, %s)", e.Body, b.Guard)
-				}
-				for i, p := range b.Parameters {
-					if i > 0 {
-						e.Parameters += ", "
+			switch rule.Symbol.Kind {
+			case codegenir.SymbolExpr:
+				e.Body = g.emitExprRule(d, rule, b)
+				if options.Bindings != nil {
+					if b.Guard != "" {
+						e.Body = fmt.Sprintf("p.Guard(%s, %s)", e.Body, b.Guard)
 					}
-					e.Parameters += p.Name + " " + p.Type
-				}
-			}
-		} else if d.Kind == "anyof" {
-			m.HasAnyof = true
-			e.Result = "p.Rule"
-			slot, kind := strconv.Quote(d.FlatName), fmt.Sprintf("tree.Kind(%q)", d.FlatName)
-			if options.Bindings != nil {
-				// bind refuses anyof bindings without slot and kind.
-				slot, kind = b.Slot, b.Kind
-			}
-			alts := anyofAlternatives(d.Expression)
-			parts := make([]string, len(alts))
-			for i, alt := range alts {
-				parts[i] = fmt.Sprintf("p.Make(%s, %s, %s)", slot, kind, g.node(alt, b))
-				if options.Bindings != nil && b.Guard != "" {
-					parts[i] = fmt.Sprintf("p.Guard(%s, %s)", parts[i], b.Guard)
-				}
-			}
-			e.Body = fmt.Sprintf("p.Choose(p.ChoiceSpec{Policy: p.All, Slot: %s}, %s)", slot, strings.Join(parts, ", "))
-			if options.Bindings != nil {
-				for i, p := range b.Parameters {
-					if i > 0 {
-						e.Parameters += ", "
+					for i, p := range b.Parameters {
+						if i > 0 {
+							e.Parameters += ", "
+						}
+						e.Parameters += p.Name + " " + p.Type
 					}
-					e.Parameters += p.Name + " " + p.Type
 				}
-			}
-		} else if d.Kind == "node" || d.Kind == "root" {
-			e.Result = "p.Rule"
-			e.Body = g.node(d.Expression, b)
-			if options.Bindings == nil {
-				e.Body = fmt.Sprintf("p.Make(%q, tree.Kind(%q), %s)", d.FlatName, d.FlatName, e.Body)
-			} else {
-				if b.Slot != "" {
-					e.Body = fmt.Sprintf("p.Make(%s, %s, %s)", b.Slot, b.Kind, e.Body)
+			case codegenir.SymbolAnyof:
+				slot, kind := strconv.Quote(d.FlatName), fmt.Sprintf("tree.Kind(%q)", d.FlatName)
+				if options.Bindings != nil {
+					// bind refuses anyof bindings without slot and kind.
+					slot, kind = b.Slot, b.Kind
 				}
-				if b.Guard != "" {
-					e.Body = fmt.Sprintf("p.Guard(%s, %s)", e.Body, b.Guard)
-				}
-				for i, p := range b.Parameters {
-					if i > 0 {
-						e.Parameters += ", "
+				alts := rule.Anyof.Alternatives
+				parts := make([]string, len(alts))
+				for i, alt := range alts {
+					parts[i] = fmt.Sprintf("p.Make(%s, %s, %s)", slot, kind, g.emitExpr(alt, b))
+					if options.Bindings != nil && b.Guard != "" {
+						parts[i] = fmt.Sprintf("p.Guard(%s, %s)", parts[i], b.Guard)
 					}
-					e.Parameters += p.Name + " " + p.Type
+				}
+				e.Body = fmt.Sprintf("p.Choose(p.ChoiceSpec{Policy: p.All, Slot: %s}, %s)", slot, strings.Join(parts, ", "))
+				if options.Bindings != nil {
+					for i, p := range b.Parameters {
+						if i > 0 {
+							e.Parameters += ", "
+						}
+						e.Parameters += p.Name + " " + p.Type
+					}
+				}
+			case codegenir.SymbolNode, codegenir.SymbolRoot:
+				e.Body = g.emitExpr(rule.Body, b)
+				if options.Bindings == nil {
+					e.Body = fmt.Sprintf("p.Make(%q, tree.Kind(%q), %s)", d.FlatName, d.FlatName, e.Body)
+				} else {
+					if b.Slot != "" {
+						e.Body = fmt.Sprintf("p.Make(%s, %s, %s)", b.Slot, b.Kind, e.Body)
+					}
+					if b.Guard != "" {
+						e.Body = fmt.Sprintf("p.Guard(%s, %s)", e.Body, b.Guard)
+					}
+					for i, p := range b.Parameters {
+						if i > 0 {
+							e.Parameters += ", "
+						}
+						e.Parameters += p.Name + " " + p.Type
+					}
 				}
 			}
 		} else if options.Bindings == nil {
@@ -525,23 +495,7 @@ func walk(e *f.Expr, visit func(*f.Expr)) {
 	}
 }
 func (g *generator) fail(d *f.Declaration, e *f.Expr, s string, args ...any) error {
-	line := d.Line
-	for _, file := range g.p.Files {
-		if file.Path == d.File {
-			line = 1
-			for i := 0; i < e.Span.Start && i < len(file.Source); i++ {
-				if file.Source[i] == '\n' {
-					line++
-				} else if file.Source[i] == '\r' {
-					line++
-					if i+1 < len(file.Source) && file.Source[i+1] == '\n' {
-						i++
-					}
-				}
-			}
-		}
-	}
-	return &f.Diagnostic{Span: e.Span, Line: line, Message: fmt.Sprintf(s, args...)}
+	return codegenir.Fail(g.p, d, e, s, args...)
 }
 func expression(s string) bool { _, err := parser.ParseExpr(s); return err == nil }
 func (g *generator) selector(d *f.Declaration) string {
@@ -751,7 +705,7 @@ func (g *generator) bind() error {
 	return nil
 }
 
-func (g *generator) exprDecl(d *f.Declaration, b RuleBinding) string {
+func (g *generator) emitExprRule(d *f.Declaration, rule *codegenir.Rule, b RuleBinding) string {
 	slot := strconv.Quote(d.FlatName)
 	kindPrefix := ""
 	if g.options.Bindings != nil {
@@ -763,93 +717,68 @@ func (g *generator) exprDecl(d *f.Declaration, b RuleBinding) string {
 			slot = b.Slot
 		}
 	}
-	atom := g.node(d.Expression.Children[0].Children[0], b)
+	atom := g.emitExpr(rule.Expr.Atom, b)
 	parts := []string{slot, atom}
-	for _, op := range d.Expression.Children[1:] {
-		var form, formSuffix string
-		switch op.Kind {
-		case f.ExprPrefix:
-			form, formSuffix = "p.Prefix", "prefix"
-		case f.ExprInfix:
-			form, formSuffix = "p.Infix", "infix"
-		case f.ExprPostfix:
-			form, formSuffix = "p.Postfix", "postfix"
+	for _, op := range rule.Expr.Operators {
+		var form string
+		switch op.Form {
+		case codegenir.OpPrefix:
+			form = "p.Prefix"
+		case codegenir.OpInfix:
+			form = "p.Infix"
+		case codegenir.OpPostfix:
+			form = "p.Postfix"
 		}
-		pow, _ := strconv.Atoi(op.Power)
-		opKind := op.OpKind
-		if opKind == "" {
-			opKind = d.FlatName + ":" + formSuffix
-		}
-		match := g.opMatch(op.Children[0])
+		match := g.emitTokenPredicate(op.Match)
 		fields := []string{
 			"Form: " + form,
 			"Match: " + match,
-			"Power: " + strconv.Itoa(pow),
+			"Power: " + strconv.Itoa(op.Power),
 		}
-		if op.Kind == f.ExprInfix {
+		if op.Form == codegenir.OpInfix {
 			assoc := "p.Left"
 			switch op.Assoc {
-			case "right":
+			case codegenir.AssocRight:
 				assoc = "p.Right"
-			case "nonassoc":
+			case codegenir.AssocNonAssoc:
 				assoc = "p.NonAssoc"
 			}
 			fields = append(fields, "Assoc: "+assoc)
 		}
-		fields = append(fields, "Kind: "+strconv.Quote(kindPrefix+opKind))
-		if op.Kind == f.ExprPostfix && len(op.Children) > 1 {
-			fields = append(fields, "Tail: "+g.node(op.Children[1], b))
+		fields = append(fields, "Kind: "+strconv.Quote(kindPrefix+op.OpKind))
+		if op.Form == codegenir.OpPostfix && op.Tail != nil {
+			fields = append(fields, "Tail: "+g.emitExpr(op.Tail, b))
 		}
 		parts = append(parts, "p.Operator{"+strings.Join(fields, ", ")+"}")
 	}
 	return call("p.Expr", parts)
 }
 
-func (g *generator) opMatch(e *f.Expr) string {
-	switch e.Kind {
-	case f.ReferenceExpr:
-		r := e.Reference
-		if r.External {
-			return g.options.Bindings.Operands[r.Identity.Name].Pattern
+func (g *generator) emitTokenPredicate(pred codegenir.TokenPredicate) string {
+	switch pred.Kind {
+	case codegenir.PredicateTokenRef:
+		if pred.Ref.External {
+			return g.options.Bindings.Operands[pred.Ref.Identity.Name].Pattern
 		}
-		d, _ := g.lookup(r.Identity)
-		return fmt.Sprintf("p.Kind(%q)", d.FlatName)
-	case f.Literal:
-		if g.options.Bindings != nil && g.options.Bindings.LiteralPatterns[e.Text] != "" {
-			return g.options.Bindings.LiteralPatterns[e.Text]
+		return fmt.Sprintf("p.Kind(%q)", pred.Ref.FlatName)
+	case codegenir.PredicateLiteral:
+		if g.options.Bindings != nil && g.options.Bindings.LiteralPatterns[pred.Literal] != "" {
+			return g.options.Bindings.LiteralPatterns[pred.Literal]
 		}
-		return fmt.Sprintf("p.Word(%q)", e.Text)
+		return fmt.Sprintf("p.Word(%q)", pred.Literal)
 	}
-	panic("validated expr operator matcher: " + e.Kind)
-}
-func hasMultiChoice(e *f.Expr) bool {
-	if e == nil {
-		return false
-	}
-	if e.Kind == f.LookaheadPos || e.Kind == f.LookaheadNeg {
-		return false
-	}
-	if e.Kind == f.Exact {
-		if n, err := strconv.Atoi(e.Count); err == nil && n == 0 {
-			return false
-		}
-	}
-	if e.Kind == f.Choice && len(e.Children) > 1 {
-		return true
-	}
-	for _, c := range e.Children {
-		if hasMultiChoice(c) {
-			return true
-		}
-	}
-	return false
+	panic("validated token predicate: " + pred.Kind)
 }
 
 func choicePolicyExpr(policy string) (string, error) {
-	switch policy {
-	case "", "first":
+	p, err := codegenir.ValidateChoicePolicy(codegenir.ChoicePolicy(policy))
+	if err != nil {
+		return "", err
+	}
+	switch p {
+	case codegenir.ChoiceFirst:
 		return "p.First", nil
-	case "longest":
+	case codegenir.ChoiceLongest:
 		return "p.Longest", nil
 	default:
 		return "", fmt.Errorf("invalid choice policy %q: expected first or longest", policy)
@@ -872,31 +801,18 @@ func (g *generator) registeredHostRule(id f.Identity) bool {
 }
 
 func call(s string, parts []string) string { return s + "(" + strings.Join(parts, ", ") + ")" }
-func (g *generator) lookaheadPatterns(e *f.Expr) []string {
-	switch e.Kind {
-	case f.Group:
-		return g.lookaheadPatterns(e.Children[0])
-	case f.Choice, f.Sequence:
-		var out []string
-		for _, c := range e.Children {
-			out = append(out, g.lookaheadPatterns(c)...)
+
+func (g *generator) emitExpr(e *codegenir.Expr, b RuleBinding) string {
+	return g.emitExprWithRecovery(e, b, nil)
+}
+
+func (g *generator) emitExprWithRecovery(e *codegenir.Expr, b RuleBinding, sites map[*f.Expr]bool) string {
+	if e.Kind == codegenir.ExprLookaheadPos || e.Kind == codegenir.ExprLookaheadNeg {
+		pats := make([]string, len(e.Predicates))
+		for i, pred := range e.Predicates {
+			pats[i] = g.emitTokenPredicate(pred)
 		}
-		return out
-	case f.ReferenceExpr, f.Literal:
-		return []string{g.opMatch(e)}
-	default:
-		panic("validated lookahead operand: " + e.Kind)
-	}
-}
-
-func (g *generator) node(e *f.Expr, b RuleBinding) string {
-	return g.nodeWithRecovery(e, b, nil)
-}
-
-func (g *generator) nodeWithRecovery(e *f.Expr, b RuleBinding, sites map[*f.Expr]bool) string {
-	if e.Kind == f.LookaheadPos || e.Kind == f.LookaheadNeg {
-		pats := g.lookaheadPatterns(e.Children[0])
-		if e.Kind == f.LookaheadPos {
+		if e.Kind == codegenir.ExprLookaheadPos {
 			if len(pats) == 1 {
 				return fmt.Sprintf("p.At(%s)", pats[0])
 			}
@@ -915,84 +831,76 @@ func (g *generator) nodeWithRecovery(e *f.Expr, b RuleBinding, sites map[*f.Expr
 		}
 		return call("p.Seq", arms)
 	}
-	var children []string
-	for _, c := range e.Children {
-		children = append(children, g.nodeWithRecovery(c, b, sites))
+	children := make([]string, len(e.Children))
+	for i, c := range e.Children {
+		children[i] = g.emitExprWithRecovery(c, b, sites)
 	}
 	switch e.Kind {
-	case f.ReferenceExpr:
-		r := e.Reference
+	case codegenir.ExprRef:
+		r := e.Ref
 		if r.External {
 			return g.options.Bindings.Operands[r.Identity.Name].Rule
 		}
-		d, _ := g.lookup(r.Identity)
-		if d.Kind == "token" {
-			return fmt.Sprintf("p.Tok(p.Kind(%q))", d.FlatName)
+		if r.Kind == codegenir.SymbolToken {
+			return fmt.Sprintf("p.Tok(p.Kind(%q))", r.FlatName)
 		}
-		if g.options.Bindings == nil || g.registeredHostRule(d.ID) {
-			return fmt.Sprintf("p.Ref(%q)", g.names[d.ID])
+		if g.options.Bindings == nil || g.registeredHostRule(r.Identity) {
+			return fmt.Sprintf("p.Ref(%q)", g.names[r.Identity])
 		}
-		return call(g.names[d.ID], g.rules[d.ID].Arguments)
-	case f.Literal:
-		if g.options.Bindings != nil && g.options.Bindings.Literals[e.Text] != "" {
-			return g.options.Bindings.Literals[e.Text]
+		return call(g.names[r.Identity], g.rules[r.Identity].Arguments)
+	case codegenir.ExprLiteral:
+		if g.options.Bindings != nil && g.options.Bindings.Literals[e.Literal] != "" {
+			return g.options.Bindings.Literals[e.Literal]
 		}
-		return fmt.Sprintf("p.Tok(p.Word(%q))", e.Text)
-	case f.Choice:
+		return fmt.Sprintf("p.Tok(p.Word(%q))", e.Literal)
+	case codegenir.ExprChoice:
 		if len(children) == 1 {
 			return children[0]
 		}
-		if b.UnboundedLookahead {
+		if e.Choice != nil && e.Choice.UnboundedLookahead {
 			g.usedMath = true
 			g.declUsedMath[g.currentDecl] = true
 			return fmt.Sprintf("p.Choose(p.ChoiceSpec{Policy:p.First, Lookahead:math.MaxInt}, %s)", strings.Join(children, ", "))
 		}
-		policy := g.options.ChoicePolicy
-		if b.ChoicePolicy != "" {
-			policy = b.ChoicePolicy
-		}
-		policyExpr, _ := choicePolicyExpr(policy)
-		return fmt.Sprintf("p.Choose(p.ChoiceSpec{Policy:%s, Lookahead:%d}, %s)", policyExpr, b.Lookahead, strings.Join(children, ", "))
-	case f.Sequence:
+		policyExpr, _ := choicePolicyExpr(string(e.Choice.Policy))
+		return fmt.Sprintf("p.Choose(p.ChoiceSpec{Policy:%s, Lookahead:%d}, %s)", policyExpr, e.Choice.Lookahead, strings.Join(children, ", "))
+	case codegenir.ExprSequence:
 		return call("p.Seq", children)
-	case f.Group, f.ExprKind("body"):
-		return children[0]
-	case f.Optional:
+	case codegenir.ExprOptional:
 		if b.UnboundedLookahead {
 			g.usedMath = true
 			g.declUsedMath[g.currentDecl] = true
 			return fmt.Sprintf("p.Opt(p.Choose(p.ChoiceSpec{Policy:p.First, Lookahead:math.MaxInt}, %s))", children[0])
 		}
 		return call("p.Opt", children)
-	case f.ZeroOrMore:
+	case codegenir.ExprZeroOrMore:
 		if b.UnboundedLookahead {
 			g.usedMath = true
 			g.declUsedMath[g.currentDecl] = true
 			return fmt.Sprintf("p.Many(p.Choose(p.ChoiceSpec{Policy:p.First, Lookahead:math.MaxInt}, %s))", children[0])
 		}
 		return call("p.Many", children)
-	case f.OneOrMore:
+	case codegenir.ExprOneOrMore:
 		if b.UnboundedLookahead {
 			g.usedMath = true
 			g.declUsedMath[g.currentDecl] = true
 			return fmt.Sprintf("p.Seq(%s, p.Many(p.Choose(p.ChoiceSpec{Policy:p.First, Lookahead:math.MaxInt}, %s)))", children[0], children[0])
 		}
 		return "p.Seq(" + children[0] + ", p.Many(" + children[0] + "))"
-	case f.Exact:
-		n, _ := strconv.Atoi(e.Count)
-		parts := make([]string, n)
+	case codegenir.ExprExact:
+		parts := make([]string, e.Count)
 		for i := range parts {
 			parts[i] = children[0]
 		}
 		return call("p.Seq", parts)
-	case f.Capture:
-		binding := fmt.Sprintf("p.Bind(%q, %s)", e.Text, children[0])
-		if sites[e] {
-			return fmt.Sprintf("recoverCapture(%q, %s)", e.Text, binding)
+	case codegenir.ExprCapture:
+		binding := fmt.Sprintf("p.Bind(%q, %s)", e.CaptureName, children[0])
+		if e.Source != nil && sites[e.Source] {
+			return fmt.Sprintf("recoverCapture(%q, %s)", e.CaptureName, binding)
 		}
 		return binding
 	}
-	panic("validated node operator: " + e.Kind)
+	panic("validated lowered expression: " + e.Kind)
 }
 func (g *generator) class(e *f.Expr) string {
 	var c []string

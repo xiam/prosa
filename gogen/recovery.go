@@ -3,6 +3,7 @@ package gogen
 import (
 	"fmt"
 
+	"github.com/xiam/prosa/codegenir"
 	f "github.com/xiam/prosa/fragments"
 )
 
@@ -14,10 +15,10 @@ type recoveryProduction struct {
 // recoveryProductions emits variants only for sites whose required capture
 // can be replaced without losing a production's consuming prefix.
 func (g *generator) recoveryProductions() []recoveryProduction {
-	blocked := g.reachableFromAnyof()
 	var productions []recoveryProduction
 	for _, d := range g.declarations {
-		if (d.Kind != "node" && d.Kind != "root") || blocked[d.ID] {
+		sym, ok := g.ir.SymbolByID(d.ID)
+		if (d.Kind != "node" && d.Kind != "root") || (ok && sym.ReachableFromAnyof) {
 			continue
 		}
 		body := unwrapNodeGrouping(d.Expression)
@@ -46,8 +47,9 @@ func (g *generator) recoveryProductions() []recoveryProduction {
 			consumed = consumed || g.measure(part, "tokens", "").min > 0
 		}
 		if len(sites) > 0 {
+			rule, _ := g.ir.RuleByID(d.ID)
 			production.Body = fmt.Sprintf("p.Make(%q, tree.Kind(%q), %s)", d.FlatName, d.FlatName,
-				g.nodeWithRecovery(d.Expression, g.rules[d.ID], sites))
+				g.emitExprWithRecovery(rule.Body, g.rules[d.ID], sites))
 			productions = append(productions, production)
 		}
 	}
@@ -55,13 +57,5 @@ func (g *generator) recoveryProductions() []recoveryProduction {
 }
 
 func unwrapNodeGrouping(e *f.Expr) *f.Expr {
-	for len(e.Children) == 1 {
-		switch e.Kind {
-		case f.Group, f.Sequence, f.Choice, f.ExprKind("body"):
-			e = e.Children[0]
-		default:
-			return e
-		}
-	}
-	return e
+	return codegenir.UnwrapGrouping(e)
 }

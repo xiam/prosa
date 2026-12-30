@@ -1,3 +1,4 @@
 // A rootless fragment with a named token and public Count node.
 token Number = [0-9]+
+
 node Count = Number->value
